@@ -15,7 +15,7 @@ MCP-серверы для маркетплейсов: ИИ-агент (Claude Co
 Нужно: Node.js 20+, Google Chrome, Claude Code (или Codex / Claude Desktop).
 
 ```bash
-git clone https://github.com/<owner>/marketplace-mcp.git
+git clone https://github.com/chernyshevnikita66-netizen/marketplace-mcp.git
 cd marketplace-mcp
 
 # AliExpress
