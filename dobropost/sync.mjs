@@ -8,9 +8,8 @@
  *
  * Состояние: ~/.mcp-dobropost/sync-state.json (какие заказы/треки уже заведены, дата старта).
  * Берёт только заказы, созданные после первого запуска (или SYNC_SINCE=YYYY-MM-DD).
- * Название по-русски пишет Claude (нужен ANTHROPIC_API_KEY).
+ * Название по-русски пишет бесплатная модель на Groq (GROQ_API_KEYS в ~/.mcp-dobropost/.env); если Groq не ответил и задан ANTHROPIC_API_KEY — Claude.
  */
-import Anthropic from '@anthropic-ai/sdk';
 import { execFileSync } from 'child_process';
 import fs from 'fs';
 import os from 'os';
@@ -24,6 +23,8 @@ const HOME = path.join(os.homedir(), '.mcp-dobropost');
 const STATE = path.join(HOME, 'sync-state.json');
 const DRY = process.argv.includes('--dry');
 fs.mkdirSync(HOME, { recursive: true });
+// ~/.mcp-dobropost/.env: GROQ_API_KEYS=k1,k2,k3  GROQ_MODEL=...  (ключи не в репозитории)
+try { for (const l of fs.readFileSync(path.join(HOME, '.env'), 'utf8').split('\n')) { const m = l.match(/^([A-Z_]+)=(.*)$/); if (m && !process.env[m[1]]) process.env[m[1]] = m[2].trim(); } } catch { }
 
 const log = (...a) => console.log(new Date().toISOString().slice(0, 19), ...a);
 
@@ -43,26 +44,54 @@ function notify(title, text) {
   try { execFileSync('osascript', ['-e', `display notification ${JSON.stringify(text)} with title ${JSON.stringify(title)}`]); } catch { }
 }
 
-function apiKey() { return process.env.ANTHROPIC_API_KEY; }
+const SYSTEM = 'Ты пишешь наименование товара для карточки посылки на складе-посреднике и таможенной декларации. Ответ: одна строка на русском, 4–8 слов, не длиннее 60 символов: что это за вещь, для кого (мужское/женское, если ясно), материал и цвет. Без брендов, маркетинга, кавычек и точки в конце. Строго от 4 до 8 слов. Примеры: «джинсы мужские чёрные клёш хлопковые», «ботинки мужские кожаные чёрные на молнии». Только наименование, без пояснений.';
 
-const client = new Anthropic({ apiKey: apiKey() });
+/** Бесплатно: Groq (OpenAI-совместимый), ключи по кругу при 429/ошибке. */
+async function viaGroq(user) {
+  const keys = (process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY || '').split(',').map(k => k.trim()).filter(Boolean);
+  let last;
+  for (const key of keys) {
+    const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b', temperature: 0.2, max_tokens: 1500, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] }),
+    }).catch(e => ({ ok: false, status: 0, text: async () => e.message }));
+    if (r.ok) return (await r.json()).choices?.[0]?.message?.content || '';
+    last = `Groq HTTP ${r.status}: ${(await r.text()).slice(0, 150)}`;
+  }
+  throw new Error(last || 'Нет GROQ_API_KEYS');
+}
 
-/** Китайское название + вариант → русское наименование для склада/таможни (4–8 слов, ≤60 символов). */
-async function russianName(title, sku) {
+/** Запасной вариант (платный): Claude, если задан ANTHROPIC_API_KEY. */
+async function viaClaude(user) {
+  const { default: Anthropic } = await import('@anthropic-ai/sdk');
+  const client = new Anthropic();
   const response = await client.messages.create({
-    model: 'claude-opus-5-5',
-    max_tokens: 1000,
-    output_config: { effort: 'low' },
-    system: 'Ты пишешь наименование товара для карточки посылки на складе-посреднике и таможенной декларации. Ответ: одна строка на русском, 4–8 слов, не длиннее 60 символов: что это за вещь, для кого (мужское/женское, если ясно), материал и цвет. Без брендов, маркетинга, кавычек и точки в конце.',
-    messages: [{ role: 'user', content: `Название на Таобао: ${title}\nВариант: ${sku || '—'}` }],
+    model: 'claude-opus-5-5', max_tokens: 1000, output_config: { effort: 'low' },
+    system: SYSTEM, messages: [{ role: 'user', content: user }],
   });
-  if (response.stop_reason === 'refusal') throw new Error('Модель отказалась переводить название');
-  const text = response.content.filter(b => b.type === 'text').map(b => b.text).join(' ').replace(/\s+/g, ' ').trim().replace(/[.«»"]+$/g, '');
+  if (response.stop_reason === 'refusal') throw new Error('Claude отказался переводить название');
+  return response.content.filter(b => b.type === 'text').map(b => b.text).join(' ');
+}
+
+function cleanName(text) {
+  text = String(text).replace(/<think>[\s\S]*?<\/think>/gi, '').split('\n').map(x => x.trim()).filter(Boolean)[0] || '';
+  text = text.replace(/^(наименование|название)\s*:\s*/i, '').replace(/^[«"'\s]+|[.«»"'\s]+$/g, '').replace(/\s+/g, ' ');
   const words = text.split(' ');
   let name = text;
   while (name.length > 60 && words.length > 4) { words.pop(); name = words.join(' '); }
-  if (name.split(' ').length < 4 || name.length > 60) throw new Error(`Плохое наименование: «${text}»`);
+  if (!/[а-яё]/i.test(name) || name.split(' ').length < 4 || name.length > 60) throw new Error(`Плохое наименование: «${text}»`);
   return name;
+}
+
+/** Китайское название + вариант → русское наименование для склада/таможни (4–8 слов, ≤60 символов). */
+async function russianName(title, sku) {
+  const user = `Название на Таобао: ${title}\nВариант: ${sku || '—'}`;
+  try { try { return cleanName(await viaGroq(user)); } catch (e) { if (!/Плохое наименование/.test(e.message)) throw e; return cleanName(await viaGroq(user + '\nНужно 4–8 слов.')); } }
+  catch (e) {
+    if (!process.env.ANTHROPIC_API_KEY) throw e;
+    log('Groq не справился, беру Claude:', e.message);
+    return cleanName(await viaClaude(user));
+  }
 }
 
 /** Сопоставить товар из посылки с позицией заказа (по названию). */
