@@ -284,6 +284,8 @@ async function item({ url, max_skus = 80 }) {
     shopScores: Object.fromEntries((d.seller?.evaluates || []).map(e => [e.type, `${String(e.score).trim()} ${e.levelText || ''}`.trim()])),
     shop: d.seller?.shopName, sellerNick: d.seller?.sellerNick, sellerUid: d.seller?.encryptUid, sellerType: d.seller?.sellerType === 'B' ? 'Tmall' : 'Taobao', shopUrl: d.seller?.pcShopUrl || d.seller?.shopUrl,
     options: props.map(pr => ({ name: pr.name, values: (pr.values || []).map(v => v.name) })),
+    optionImages: Object.fromEntries(props.flatMap(pr => (pr.values || []).filter(v => v.image).map(v => [v.name, v.image]))),
+    images: (d.item?.images || []).slice(0, 6),
     skus,
     guarantees: [...new Set((d.componentsVO?.extensionInfoVO?.infos || []).filter(i => i.type === 'GUARANTEE').flatMap(i => (i.items || []).flatMap(x => x.text || [])))],
     shipping: s2i['0']?.logisticsTime || null,
@@ -502,11 +504,11 @@ async function send({ url, text, attach_item = false }) {
   await p.waitForTimeout(400);
   await f.locator('button.send-btn').first().click();
   let delivered = false;
-  for (let i = 0; i < 20 && !delivered; i++) {
+  const norm = (x) => String(x).replace(/\s+/g, '');
+  for (let i = 0; i < 30 && !delivered; i++) {
     await p.waitForTimeout(500);
-    const hist = await f.locator('.message-list').first().innerText().catch(() => '');
-    const left = (await box.innerText().catch(() => '')).trim();
-    delivered = hist.includes(text.slice(0, 20)) && !left.includes(text.slice(0, 15));
+    const msgs = await messages(f, 60, await myNick());
+    delivered = msgs.some(m => m.from === 'me' && norm(m.text).includes(norm(text).slice(0, 20)));
   }
   if (delivered) logSent({ at: new Date().toISOString(), itemId: it.id, shop: it.shop, text });
   return { success: delivered, itemId: it.id, shop: it.shop, ...(itemSent !== null ? { itemCardSent: itemSent } : {}), ...(delivered ? {} : { error: 'Сообщение не появилось в чате, проверь вручную' }) };
