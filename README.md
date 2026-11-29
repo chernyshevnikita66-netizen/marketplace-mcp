@@ -58,6 +58,10 @@ args = ["/полный/путь/marketplace-mcp/taobao/server.js"]
 
 `claude_desktop_config.json` → `"mcpServers": { "taobao": { "command": "node", "args": ["/полный/путь/marketplace-mcp/taobao/server.js"] } }`. То же для `ali` и `avito`.
 
+## Сервер
+
+Как держать всё на одном маленьком VPS (общий замок браузера, VNC для проверок входа, Groq с российского IP): [`deploy/README.md`](deploy/README.md).
+
 ## Правила, чтобы не забанили
 
 - Капчи решает человек, агент их не трогает. Если инструмент вернул «капча», вызови `*_login` и пройди её в окне.

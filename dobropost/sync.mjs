@@ -50,11 +50,21 @@ const SYSTEM = 'Ты пишешь наименование товара для �
 async function viaGroq(user) {
   const keys = (process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY || '').split(',').map(k => k.trim()).filter(Boolean);
   let last;
+  const body = JSON.stringify({ model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b', temperature: 0.2, max_tokens: 1500, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] });
   for (const key of keys) {
-    const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-      method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model: process.env.GROQ_MODEL || 'qwen/qwen3.8-27b', temperature: 0.2, max_tokens: 1500, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] }),
-    }).catch(e => ({ ok: false, status: 0, text: async () => e.message }));
+    let r;
+    if (process.env.GROQ_SOCKS) {
+      // С российского IP Groq отвечает 403 — идём через SOCKS-туннель (curl умеет socks5, fetch нет)
+      try {
+        const out = execFileSync('curl', ['-s', '-m', '60', '--socks5-hostname', process.env.GROQ_SOCKS, '-w', '\n%{http_code}', '-H', `authorization: Bearer ${key}`, '-H', 'content-type: application/json', '--data-binary', '@-', 'https://api.groq.com/openai/v1/chat/completions'], { input: body, encoding: 'utf8', maxBuffer: 5 * 1024 * 1024 });
+        const i = out.lastIndexOf('\n'); const status = Number(out.slice(i + 1)); const text = out.slice(0, i);
+        r = { ok: status >= 200 && status < 300, status, json: async () => JSON.parse(text), text: async () => text };
+      } catch (e) { r = { ok: false, status: 0, text: async () => e.message }; }
+    } else {
+      r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body,
+      }).catch(e => ({ ok: false, status: 0, text: async () => e.message }));
+    }
     if (r.ok) return (await r.json()).choices?.[0]?.message?.content || '';
     last = `Groq HTTP ${r.status}: ${(await r.text()).slice(0, 150)}`;
   }
@@ -102,6 +112,7 @@ function matchItem(order, goodsName) {
 
 async function main() {
   const state = loadState();
+  if (DRY && process.env.SYNC_SINCE) state.since = process.env.SYNC_SINCE; // для проверки на старых заказах
   log(`старт${DRY ? ' (dry-run)' : ''}, заказы с ${state.since}`);
   const st = cli(DP, 'dp_status');
   if (!st.loggedIn) throw new Error('DobroPost: нужен вход (dp_login)');

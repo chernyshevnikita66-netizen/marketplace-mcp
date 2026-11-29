@@ -20,6 +20,9 @@ const IDLE_MS = 5 * 60 * 1000;
 const PAGES_PER_10MIN = 30;
 fs.mkdirSync(HOME, { recursive: true });
 
+// На маленьком сервере один Chromium на всех: MCP_BROWSER_LOCK=/opt/mcp-shared/browser-lock.mjs
+const LOCK = process.env.MCP_BROWSER_LOCK ? await import(process.env.MCP_BROWSER_LOCK) : null;
+
 let ctx = null, ctxHeadless = true, ctxOffscreen = true, idleTimer = null;
 const opened = [];
 
@@ -29,13 +32,14 @@ const DEFAULT_HEADLESS = process.env.TB_HEADLESS === '1';
 async function getContext({ headless = DEFAULT_HEADLESS, offscreen = true } = {}) {
   if (ctx && (ctxHeadless !== headless || ctxOffscreen !== offscreen)) { await ctx.close().catch(() => { }); ctx = null; }
   if (!ctx) {
+    if (LOCK) await LOCK.acquire('taobao');
     ctx = await chromium.launchPersistentContext(PROFILE, {
       headless, viewport: { width: 1366, height: 900 }, locale: 'zh-CN',
       ...(process.env.TB_CHANNEL !== 'chromium' ? { channel: 'chrome' } : {}),
       args: ['--disable-blink-features=AutomationControlled', '--disable-gpu', ...(!headless && offscreen ? ['--window-position=-2400,0'] : [])],
     });
     ctxHeadless = headless; ctxOffscreen = offscreen;
-    const me = ctx; me.on('close', () => { if (ctx === me) ctx = null; });
+    const me = ctx; me.on('close', () => { if (ctx === me) ctx = null; LOCK?.release(); });
   }
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => { ctx?.close().catch(() => { }); ctx = null; }, IDLE_MS);

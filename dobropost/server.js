@@ -19,18 +19,22 @@ const PROFILE = process.env.DP_PROFILE || path.join(HOME, 'profile');
 const IDLE_MS = 5 * 60 * 1000;
 fs.mkdirSync(HOME, { recursive: true });
 
+// На маленьком сервере один Chromium на всех: MCP_BROWSER_LOCK=/opt/mcp-shared/browser-lock.mjs
+const LOCK = process.env.MCP_BROWSER_LOCK ? await import(process.env.MCP_BROWSER_LOCK) : null;
+
 let ctx = null, ctxHeadless = true, idleTimer = null;
 
 async function getContext({ headless = process.env.DP_HEADLESS !== '0' } = {}) {
   if (ctx && ctxHeadless !== headless) { await ctx.close().catch(() => { }); ctx = null; }
   if (!ctx) {
+    if (LOCK) await LOCK.acquire('dobropost');
     ctx = await chromium.launchPersistentContext(PROFILE, {
       headless, viewport: { width: 1366, height: 900 }, locale: 'ru-RU',
       ...(process.env.DP_CHANNEL !== 'chromium' ? { channel: 'chrome' } : {}),
       args: ['--disable-blink-features=AutomationControlled', '--disable-gpu'],
     });
     ctxHeadless = headless;
-    const me = ctx; me.on('close', () => { if (ctx === me) ctx = null; });
+    const me = ctx; me.on('close', () => { if (ctx === me) ctx = null; LOCK?.release(); });
   }
   clearTimeout(idleTimer);
   idleTimer = setTimeout(() => { ctx?.close().catch(() => { }); ctx = null; }, IDLE_MS);
@@ -114,7 +118,8 @@ async function prepPhoto(photo) {
   src = src.replace(/^~(?=\/)/, os.homedir());
   if (!fs.existsSync(src)) throw new Error(`Нет файла ${src}`);
   const out = path.join(os.tmpdir(), `dp-photo-${Date.now()}.jpg`);
-  execFileSync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '80', '-Z', '1200', src, '--out', out], { stdio: 'ignore' }); // macOS: в JPEG, ≤1200px
+  if (process.platform === 'darwin') execFileSync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '80', '-Z', '1200', src, '--out', out], { stdio: 'ignore' }); // macOS: в JPEG, ≤1200px
+  else execFileSync(process.env.DP_PYTHON || 'python3', ['-c', 'import sys;from PIL import Image;im=Image.open(sys.argv[1]).convert("RGB");im.thumbnail((1200,1200));im.save(sys.argv[2],"JPEG",quality=80)', src, out], { stdio: 'ignore' }); // Linux: Pillow
   if (fs.statSync(out).size > 2 * 1024 * 1024) throw new Error('Фото больше 2 МБ даже после сжатия');
   return out;
 }
