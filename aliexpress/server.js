@@ -44,7 +44,34 @@ async function page() {
   return c.pages()[0] || c.newPage();
 }
 
+// ---------- бережный режим: кэш, дневной лимит, пауза после капчи ----------
+const CACHE_DIR = path.join(HOME, 'cache'); fs.mkdirSync(CACHE_DIR, { recursive: true });
+const USAGE = path.join(HOME, 'usage.json'), COOLDOWN = path.join(HOME, 'cooldown.json');
+const DAILY_PAGES = Number(process.env.ALI_DAILY_PAGES || 80);
+const readJ = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
+const hhmm = (ms) => new Date(ms).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+async function cached(key, ttlMs, fresh, fn) {
+  const file = path.join(CACHE_DIR, key.replace(/[^\w.-]+/g, '_').slice(0, 150) + '.json');
+  if (!fresh) { const c = readJ(file, null); if (c && Date.now() - c.at < ttlMs) return { ...c.data, cachedAt: new Date(c.at).toISOString() }; }
+  const data = await fn(); if (data?.success) fs.writeFileSync(file, JSON.stringify({ at: Date.now(), data })); return data;
+}
+function guardBeforePage() {
+  const cd = readJ(COOLDOWN, {});
+  if (cd.until && Date.now() < cd.until) throw new Error(`Али на паузе до ${hhmm(cd.until)} (была капча). Пройти сейчас: ali_login — пауза снимется.`);
+  const today = new Date().toISOString().slice(0, 10); const u = readJ(USAGE, {}); if (u.date !== today) { u.date = today; u.pages = 0; }
+  if (u.pages >= DAILY_PAGES) throw new Error(`Дневной лимит Али ${DAILY_PAGES} страниц исчерпан — продолжим завтра (или подними ALI_DAILY_PAGES).`);
+  u.pages++; fs.writeFileSync(USAGE, JSON.stringify(u));
+}
+function strike() {
+  const cd = readJ(COOLDOWN, {}); const now = Date.now();
+  const strikes = (cd.strikes || []).filter(t => now - t < 864e5).concat(now); const min = strikes.length >= 2 ? 120 : 30;
+  fs.writeFileSync(COOLDOWN, JSON.stringify({ until: now + min * 60000, strikes }));
+  return `Али поставлен на паузу до ${hhmm(now + min * 60000)}, чтобы не нарваться на бан. Пройти проверку сейчас: ali_login.`;
+}
+const clearCooldown = () => { try { fs.unlinkSync(COOLDOWN); } catch { } };
+
 async function open(url) {
+  guardBeforePage();
   const now = Date.now();
   while (opened.length && now - opened[0] > 10 * 60 * 1000) opened.shift();
   if (opened.length >= PAGES_PER_10MIN) throw new Error(`Лимит ${PAGES_PER_10MIN} страниц за 10 мин, подожди пару минут`);
@@ -54,7 +81,7 @@ async function open(url) {
   await p.waitForTimeout(2500);
   const html = (await p.content()).slice(0, 20000);
   if (/punish|captcha|slide to verify|нажмите и удерживайте/i.test(html) && !/item|wholesale|chat/i.test(p.url())) {
-    throw new Error('Али показал капчу/проверку. Вызови ali_login и пройди её в окне.');
+    throw new Error('Али показал капчу/проверку. ' + strike());
   }
   return p;
 }
@@ -73,7 +100,10 @@ const num = (s) => Number(String(s).replace(/[^\d,.]/g, '').replace(',', '.')) |
 const itemId = (s) => String(s).match(/(\d{9,})/)?.[1];
 
 // ---------- поиск ----------
-async function search({ query, page: pg = 1, sort = 'default', price_min, price_max, limit = 40 }) {
+async function search(args) {
+  return cached(`search_${JSON.stringify({ ...args, fresh: undefined })}`, 3600e3, args.fresh, () => searchLive(args));
+}
+async function searchLive({ query, page: pg = 1, sort = 'default', price_min, price_max, limit = 40 }) {
   if (!query) throw new Error('Пустой запрос');
   const u = new URL(BASE + '/wholesale');
   u.searchParams.set('SearchText', query); u.searchParams.set('page', String(pg));
@@ -111,7 +141,11 @@ async function productData(p, id) {
   return JSON.parse(r.text).data;
 }
 
-async function item({ url, max_skus = 60 }) {
+async function item({ url, max_skus = 60, fresh = false }) {
+  const full = await cached(`item_${itemId(url)}`, 12 * 3600e3, fresh, () => itemLive({ url, max_skus: 2000 }));
+  return full?.skus ? { ...full, skus: full.skus.slice(0, max_skus) } : full;
+}
+async function itemLive({ url, max_skus = 60 }) {
   const id = itemId(url); if (!id) throw new Error('Нужна ссылка на товар или его id');
   const p = await open(`${BASE}/item/${id}.html`);
   const d = await productData(p, id);
@@ -213,7 +247,7 @@ async function login({ timeout_min = 10 }) {
   while (Date.now() < until) {
     clearTimeout(idleTimer); // не даём таймеру простоя закрыть окно, пока человек входит
     const r = await apiGet(p, `/aer-jsonapi/v1/bx/pdp/web/productData?productId=1005008095982198&sourceId=0&sku_id=0`).catch(() => null);
-    if (r?.status === 200 && JSON.parse(r.text).data?.isLogin) { await c.close(); ctx = null; return { success: true, loggedIn: true }; }
+    if (r?.status === 200 && JSON.parse(r.text).data?.isLogin) { clearCooldown(); await c.close(); ctx = null; return { success: true, loggedIn: true }; }
     await p.waitForTimeout(5000);
   }
   return { success: false, error: 'Вход не выполнен за отведённое время' };

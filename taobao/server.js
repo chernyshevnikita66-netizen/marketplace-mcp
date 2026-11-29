@@ -62,11 +62,47 @@ async function pace() {
 }
 
 function rateLimit() {
+  guardBeforePage(); // пауза после капчи и дневной лимит — до запуска браузера
   const now = Date.now();
   while (opened.length && now - opened[0] > 10 * 60 * 1000) opened.shift();
   if (opened.length >= PAGES_PER_10MIN) throw new Error(`Лимит ${PAGES_PER_10MIN} страниц за 10 мин, подожди пару минут`);
   opened.push(now);
 }
+
+// ---------- бережный режим: кэш, дневной лимит, пауза после капчи ----------
+// Цель — реже упираться в антибот: не открывать одно и то же повторно, не делать пачек,
+// а после капчи/сброса входа замолчать и дать человеку пройти проверку (tb_login).
+const CACHE_DIR = path.join(HOME, 'cache'); fs.mkdirSync(CACHE_DIR, { recursive: true });
+const USAGE = path.join(HOME, 'usage.json'), COOLDOWN = path.join(HOME, 'cooldown.json');
+const DAILY_PAGES = Number(process.env.TB_DAILY_PAGES || 60);
+const readJ = (f, d) => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } };
+const hhmm = (ms) => new Date(ms).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+
+async function cached(key, ttlMs, fresh, fn) {
+  const file = path.join(CACHE_DIR, key.replace(/[^\w.-]+/g, '_').slice(0, 150) + '.json');
+  if (!fresh) { const c = readJ(file, null); if (c && Date.now() - c.at < ttlMs) return { ...c.data, cachedAt: new Date(c.at).toISOString() }; }
+  const data = await fn();
+  if (data?.success) fs.writeFileSync(file, JSON.stringify({ at: Date.now(), data }));
+  return data;
+}
+
+function guardBeforePage() {
+  const cd = readJ(COOLDOWN, {});
+  if (cd.until && Date.now() < cd.until) throw new Error(`Таобао на паузе до ${hhmm(cd.until)} (была капча/проверка). Можно пройти её сразу: tb_login — тогда пауза снимется.`);
+  const today = new Date().toISOString().slice(0, 10);
+  const u = readJ(USAGE, {}); if (u.date !== today) { u.date = today; u.pages = 0; }
+  if (u.pages >= DAILY_PAGES) throw new Error(`Дневной лимит Таобао ${DAILY_PAGES} страниц исчерпан — продолжим завтра (или подними TB_DAILY_PAGES).`);
+  u.pages++; fs.writeFileSync(USAGE, JSON.stringify(u));
+}
+
+function strike(kind) {
+  const cd = readJ(COOLDOWN, {}); const now = Date.now();
+  const strikes = (cd.strikes || []).filter(t => now - t < 24 * 3600 * 1000).concat(now);
+  const pauseMin = strikes.length >= 2 ? 120 : 30;
+  fs.writeFileSync(COOLDOWN, JSON.stringify({ until: now + pauseMin * 60000, strikes, kind }));
+  return `Таобао поставлен на паузу до ${hhmm(now + pauseMin * 60000)}, чтобы не нарваться на бан. Пройти проверку сейчас: tb_login${kind === 'captcha' ? ' с url этой страницы' : ''}.`;
+}
+const clearCooldown = () => { try { fs.unlinkSync(COOLDOWN); } catch { } };
 
 // mtop отвечает JSONP: mtopjsonp12({...})
 function parseJsonp(t) {
@@ -78,9 +114,9 @@ function parseJsonp(t) {
 
 function checkBlocked(p, html) {
   const u = p.url();
-  if (/login\.taobao\.com|login\.tmall\.com/.test(u)) throw new Error('Таобао сбросил вход (антибот или истекла сессия). Вызови tb_login и войди по QR.');
+  if (/login\.taobao\.com|login\.tmall\.com/.test(u)) throw new Error('Таобао сбросил вход. ' + strike('login'));
   if (/punish|_____tmd_____|nocaptcha|baxia/i.test(u) || /nc_iconfont|baxia-dialog|滑动验证|请拖动/.test(html)) {
-    throw new Error('Таобао показал слайдер-капчу. Вызови tb_login и пройди её в окне.');
+    throw new Error('Таобао показал слайдер-капчу. ' + strike('captcha'));
   }
 }
 
@@ -96,7 +132,7 @@ async function quickEnter(p) {
 }
 
 /** goto с ретраями: Chrome иногда отдаёт ERR_SOCKET_NOT_CONNECTED сразу после старта. */
-async function gotoRetry(p, url) {
+async function gotoRetry(p, url, { bypassGuard = false } = {}) {
   await pace();
   for (let a = 0; ; a++) {
     try {
@@ -165,7 +201,10 @@ function sortFilter(items, { sort, price_min, price_max }) {
 }
 
 // ---------- поиск ----------
-async function search({ query, page: pg = 1, sort = 'default', price_min, price_max, limit = 48 }) {
+async function search(args) {
+  return cached(`search_${JSON.stringify({ ...args, fresh: undefined })}`, 3600e3, args.fresh, () => searchLive(args));
+}
+async function searchLive({ query, page: pg = 1, sort = 'default', price_min, price_max, limit = 48 }) {
   if (!query) throw new Error('Пустой запрос');
   const u = new URL('https://s.taobao.com/search');
   u.searchParams.set('q', query); u.searchParams.set('page', String(pg)); u.searchParams.set('tab', 'all');
@@ -214,7 +253,10 @@ async function prepImage(image) {
   return out;
 }
 
-async function imageSearch({ image, sort = 'default', price_min, price_max, limit = 48 }) {
+async function imageSearch(args) {
+  return cached(`img_${JSON.stringify({ ...args, fresh: undefined })}`, 3600e3, args.fresh, () => imageSearchLive(args));
+}
+async function imageSearchLive({ image, sort = 'default', price_min, price_max, limit = 48 }) {
   if (!image) throw new Error('Нужен путь к картинке или URL');
   const file = await prepImage(image);
   rateLimit();
@@ -243,7 +285,12 @@ async function imageSearch({ image, sort = 'default', price_min, price_max, limi
 }
 
 // ---------- карточка ----------
-async function item({ url, max_skus = 80 }) {
+async function item({ url, max_skus = 80, fresh = false }) {
+  const cid = itemIdOf(url);
+  const full = await cached(`item_${cid}`, 12 * 3600e3, fresh, () => itemLive({ url, max_skus: 2000 }));
+  return full?.skus ? { ...full, skus: full.skus.slice(0, max_skus) } : full;
+}
+async function itemLive({ url, max_skus = 80 }) {
   const id = itemIdOf(url); if (!id) throw new Error('Нужна ссылка на товар или его id');
   const { p, got } = await openAndCapture(`https://item.taobao.com/item.htm?id=${id}`, /mtop\.taobao\.pcdetail\.data\.get/i, { waitMs: 4000, want: j => !!j?.data?.skuBase });
   let d = got.map(g => g?.data).find(x => x?.skuBase);
@@ -352,7 +399,7 @@ function pickSku(it, { sku_id, options }) {
 }
 
 async function cartAdd({ url, sku_id, options, quantity = 1 }) {
-  const it = await item({ url, max_skus: 1000 });
+  const it = await item({ url, max_skus: 1000, fresh: true }); // нужна открытая страница товара и свежий остаток
   const sku = pickSku(it, { sku_id, options });
   if (sku && typeof sku.stock === 'number' && sku.stock < quantity) throw new Error(`Нет в наличии: ${sku.options}, остаток ${sku.stock}`);
   const p = await page();
@@ -659,7 +706,7 @@ async function login({ timeout_min = 10, url }) {
   const c = await getContext({ headless: false, offscreen: false });
   const p = c.pages()[0] || await c.newPage();
   // url: страница, которая уводит на login_jump (антибот на карточках) — вход проходится прямо там
-  await gotoRetry(p, url || 'https://login.taobao.com/');
+  await gotoRetry(p, url || 'https://login.taobao.com/', { bypassGuard: true });
   if (url) await p.waitForTimeout(4000);
   const until = Date.now() + timeout_min * 60000;
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -674,7 +721,8 @@ async function login({ timeout_min = 10, url }) {
       if (/punish|nocaptcha|baxia/i.test(fr.url())) captcha = true;
       else if (/nc_iconfont|baxia-dialog|请拖动|向右滑动|滑动验证|拖动到最右边/.test(await fr.content().catch(() => ''))) captcha = true;
     }
-    if (s.loggedIn && !onLogin && !captcha) { await sleep(3000); await c.close(); ctx = null; return { success: true, loggedIn: true, nick: s.nick }; }
+    if (s.loggedIn && !onLogin && !captcha) {
+      clearCooldown(); await sleep(3000); await c.close(); ctx = null; return { success: true, loggedIn: true, nick: s.nick }; }
     await sleep(3000);
   }
   return { success: false, error: 'Вход не выполнен за отведённое время' };
@@ -690,11 +738,11 @@ const tools = [
   { name: 'tb_status', description: 'Проверить, залогинен ли профиль Taobao.', inputSchema: { type: 'object', properties: {} } },
   { name: 'tb_login', description: 'Открыть окно браузера для входа в Taobao (QR в приложении Taobao или SMS, вводит пользователь). Также для прохождения слайдер-капчи. Если карточки уводят на вход (login_jump) — передай url этой карточки, вход пройдётся прямо на ней.', inputSchema: { type: 'object', properties: { timeout_min: { type: 'number' }, url: { type: 'string' } } } },
   { name: 'tb_search', description: 'Поиск на s.taobao.com: цена (CNY), продажи, магазин, город, ad=рекламное место, ссылка. Запрос пиши на китайском: русский текст пользователя переведи сам и, если нужно, сделай 2–3 варианта запроса. sort: default, price_asc, price_desc, orders.',
-    inputSchema: { type: 'object', properties: { query: { type: 'string' }, page: { type: 'number' }, sort: { type: 'string', enum: ['default', 'price_asc', 'price_desc', 'orders'] }, price_min: { type: 'number' }, price_max: { type: 'number' }, limit: { type: 'number' } }, required: ['query'] } },
+    inputSchema: { type: 'object', properties: { query: { type: 'string' }, page: { type: 'number' }, sort: { type: 'string', enum: ['default', 'price_asc', 'price_desc', 'orders'] }, price_min: { type: 'number' }, price_max: { type: 'number' }, limit: { type: 'number' }, fresh: { type: 'boolean', description: 'Не брать из кэша (кэш поиска 1 ч)' } }, required: ['query'] } },
   { name: 'tb_image_search', description: 'Поиск по фото-референсу (拍立淘): локальный путь или URL картинки → похожие товары с ценой, продажами, магазином, картинкой. Первым часто идёт тот же товар.',
     inputSchema: { type: 'object', properties: { image: { type: 'string', description: 'Путь к файлу (jpg/png/webp/heic) или URL' }, sort: { type: 'string', enum: ['default', 'price_asc', 'price_desc', 'orders'] }, price_min: { type: 'number' }, price_max: { type: 'number' }, limit: { type: 'number' } }, required: ['image'] } },
   { name: 'tb_item', description: 'Карточка товара Taobao/Tmall: все варианты (SKU) с ценами в CNY и остатком, свойства, продажи, магазин.',
-    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'Ссылка на товар или id' }, max_skus: { type: 'number' } }, required: ['url'] } },
+    inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'Ссылка на товар или id' }, max_skus: { type: 'number' }, fresh: { type: 'boolean', description: 'Не брать из кэша (кэш карточки 12 ч)' } }, required: ['url'] } },
   { name: 'tb_compare', description: 'Сравнить 2–10 товаров: диапазон цен по вариантам в наличии, цвета, размеры в наличии, оценки магазина, срок отправки, гарантии (например, 7天无理由退货). size — проверить конкретный размер.',
     inputSchema: { type: 'object', properties: { urls: { type: 'array', items: { type: 'string' } }, size: { type: 'string' } }, required: ['urls'] } },
   { name: 'tb_cart', description: 'Корзина Таобао: товары (cartId, вариант, цена, количество, магазин), итог в CNY.',
@@ -719,6 +767,10 @@ const tools = [
 ];
 
 const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_image_search: imageSearch, tb_item: item, tb_compare: compare, tb_cart: cart, tb_cart_add: cartAdd, tb_cart_remove: cartRemove, tb_chats: chats, tb_read_chat: readChat, tb_send: send, tb_checkout_preview: checkoutPreview, tb_checkout_submit: checkoutSubmit, tb_orders: orders, tb_order_tracking: orderTracking };
+
+// Один «дом» на аккаунт: если в профиле лежит DISABLED, эта копия не работает (аккаунт живёт на другом IP).
+const DISABLED = path.join(HOME, 'DISABLED');
+if (fs.existsSync(DISABLED)) for (const k of Object.keys(handlers)) handlers[k] = async () => { throw new Error('Эта копия Таобао выключена: ' + fs.readFileSync(DISABLED, 'utf8').trim()); };
 
 const server = new Server({ name: 'mcp-taobao', version: '0.1.0' }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
