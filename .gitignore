@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+*.log
+.env
+.env.local
+# профили браузеров и журналы MCP живут в домашней папке (~/.mcp-ali, ~/.mcp-taobao, ~/.avito-mcp-*), сюда не попадают
+profile/
