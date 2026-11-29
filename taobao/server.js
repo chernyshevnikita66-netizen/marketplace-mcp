@@ -512,6 +512,95 @@ async function send({ url, text, attach_item = false }) {
   return { success: delivered, itemId: it.id, shop: it.shop, ...(itemSent !== null ? { itemCardSent: itemSent } : {}), ...(delivered ? {} : { error: 'Сообщение не появилось в чате, проверь вручную' }) };
 }
 
+// ---------- оформление заказа ----------
+/** Отметить в корзине ровно нужные cartId, нажать 结算 и дождаться страницы подтверждения. */
+async function toConfirmPage(cart_ids) {
+  const ids = (Array.isArray(cart_ids) ? cart_ids : [cart_ids]).map(String).filter(Boolean);
+  if (!ids.length) throw new Error('Нужны cart_ids из tb_cart');
+  const list = await cart({});
+  const chosen = ids.map(id => list.items.find(i => i.cartId === id));
+  if (chosen.some(x => !x)) throw new Error('Части cart_ids нет в корзине: ' + ids.filter((id, k) => !chosen[k]).join(', '));
+  if (chosen.some(x => x.invalid)) throw new Error('Есть недоступные товары: ' + chosen.filter(x => x.invalid).map(x => x.title).join('; '));
+  const p = await page();
+  // строки корзины: отмечаем нужные, снимаем отметку с остальных
+  const marks = await p.evaluate((targets) => {
+    const out = [];
+    for (const row of document.querySelectorAll('[class*=cartItemInfoContainer]')) {
+      const a = row.querySelector('a[href*="id="]'); if (!a) continue;
+      const u = new URL(a.href, location.href); const itemId = u.searchParams.get('id'), skuId = u.searchParams.get('skuId');
+      let x = row, cb = null;
+      for (let i = 0; i < 6 && x && !cb; i++) { x = x.parentElement; cb = x?.querySelector('label.ant-checkbox-wrapper'); }
+      if (!cb) continue;
+      const want = targets.some(t => t.itemId === itemId && (!t.skuId || !skuId || t.skuId === skuId));
+      const checked = /ant-checkbox-wrapper-checked/.test(cb.className);
+      const key = 'mcp' + out.length; cb.setAttribute('data-mcp-cb', key);
+      out.push({ key, want, checked });
+    }
+    return out;
+  }, chosen.map(c => ({ itemId: String(c.itemId), skuId: c.skuId ? String(c.skuId) : '' })));
+  if (marks.filter(m => m.want).length !== ids.length) throw new Error(`В корзине нашлось ${marks.filter(m => m.want).length} строк из ${ids.length}`);
+  for (const m of marks) if (m.want !== m.checked) { await p.locator(`[data-mcp-cb="${m.key}"]`).click(); await p.waitForTimeout(900); }
+  await p.waitForTimeout(1200);
+  const np = p.context().waitForEvent('page', { timeout: 6000 }).catch(() => null);
+  await p.locator('div,button,a').filter({ hasText: /^结算/ }).last().click();
+  const q = (await np) || p;
+  for (let i = 0; i < 40 && !/confirm_order/.test(q.url()); i++) await q.waitForTimeout(500);
+  if (!/confirm_order/.test(q.url())) { checkBlocked(q, (await q.content()).slice(0, 30000)); throw new Error('Не открылась страница подтверждения заказа'); }
+  await q.getByText(/^提交订单/).first().waitFor({ timeout: 20000 });
+  await q.waitForTimeout(1500);
+  return { q, chosen };
+}
+
+async function readConfirm(q) {
+  const t = (await q.evaluate(() => document.body.innerText)).split('\n').map(x => x.trim()).filter(Boolean);
+  const join = (a) => a.join('').replace(/\s+/g, '');
+  const money = (label) => { const i = t.indexOf(label); if (i < 0) return null; const seg = []; for (let j = i + 1; j < t.length && j < i + 6; j++) { if (/^[￥¥\d.]+$/.test(t[j])) seg.push(t[j]); else if (seg.length) break; } return num(join(seg)); };
+  const pay = t.indexOf('付款详情');
+  const after = pay >= 0 ? t.slice(pay) : t;
+  const totalIdx = after.indexOf('合计');
+  const total = totalIdx >= 0 ? num(join(after.slice(totalIdx + 1, totalIdx + 6).filter(x => /^[￥¥\d.]+$/.test(x)))) : null;
+  const count = num(after[after.indexOf('共') + 1]);
+  const discounts = [];
+  for (const lbl of ['店铺优惠', '官方立减', '平台优惠', '首单礼金', '跨店满减', '优惠共减']) { const v = (() => { const i = after.indexOf(lbl); if (i < 0) return null; const seg = []; for (let j = i + 1; j < after.length && j < i + 6; j++) { if (/^[￥¥\d.]+$/.test(after[j])) seg.push(after[j]); else if (seg.length) break; } return num(join(seg)); })(); if (v) discounts.push(`${lbl} −${v}`); }
+  const ai = t.indexOf('确认收货地址');
+  const addrLines = ai >= 0 ? t.slice(ai + 1, ai + 8).filter(x => !/^(使用新地址|管理地址|默认)$/.test(x)) : [];
+  const region = addrLines[0] || '';
+  const phone = (addrLines.find(x => /^1\d{10}$/.test(x)) || '').replace(/^(\d{3})\d{4}(\d{4})$/, '$1****$2');
+  const ship = t.find(x => /预计.*发货|发货时间/.test(x)) || null;
+  const submitText = await q.getByText(/^提交订单/).first().innerText().catch(() => '');
+  return { region, phone, shipping: ship, count, discounts, total, submitButton: submitText.replace(/\s+/g, '') };
+}
+
+async function checkoutPreview({ cart_ids }) {
+  const { q, chosen } = await toConfirmPage(cart_ids);
+  const c = await readConfirm(q);
+  return {
+    success: true, currency: 'CNY', stage: 'preview — заказ НЕ создан',
+    items: chosen.map(x => ({ cartId: x.cartId, title: x.title, sku: x.sku, quantity: x.quantity, cartPrice: x.price, shop: x.shop })),
+    address: { region: c.region, phone: c.phone }, shipping: c.shipping, count: c.count, discounts: c.discounts, total: c.total,
+    next: `Чтобы создать заказ: tb_checkout_submit с теми же cart_ids и expected_total=${c.total} — только после явного «да» пользователя.`,
+  };
+}
+
+async function checkoutSubmit({ cart_ids, expected_total }) {
+  if (expected_total == null) throw new Error('Нужен expected_total из tb_checkout_preview');
+  const { q, chosen } = await toConfirmPage(cart_ids);
+  const c = await readConfirm(q);
+  if (c.total == null || Math.abs(c.total - Number(expected_total)) > 0.009) throw new Error(`Итог изменился: был ${expected_total}, сейчас ${c.total}. Заказ НЕ создан, покажи пользователю новую сумму.`);
+  const before = q.url();
+  await q.getByText(/^提交订单/).first().click();
+  for (let i = 0; i < 40 && q.url() === before; i++) await q.waitForTimeout(500);
+  await q.waitForTimeout(3000);
+  const url = q.url();
+  const cashier = /alipay\.com|cashier|pay\./i.test(url);
+  logSent({ at: new Date().toISOString(), kind: 'order', cart_ids: chosen.map(x => x.cartId), total: c.total, landed: url.slice(0, 120) });
+  return {
+    success: url !== before, currency: 'CNY', total: c.total, items: chosen.map(x => `${x.title} | ${x.sku}`),
+    landedOn: cashier ? 'касса Alipay' : url.slice(0, 120),
+    next: 'Заказ создан и ждёт оплаты (待付款). Оплату пользователь подтверждает сам: в приложении Taobao → 我的淘宝 → 待付款, или на открывшейся кассе. Неоплаченный заказ можно отменить.',
+  };
+}
+
 // ---------- вход ----------
 async function isLoggedIn(c) {
   const cookies = await c.cookies('https://www.taobao.com');
@@ -566,9 +655,13 @@ const tools = [
     inputSchema: { type: 'object', properties: { url: { type: 'string' }, max: { type: 'number' } }, required: ['url'] } },
   { name: 'tb_send', description: 'Написать продавцу товара в 旺旺. ВЫЗЫВАТЬ ТОЛЬКО после подтверждения текста пользователем. Пиши по-китайски коротко (перевод — твой), например про замеры, наличие размера, сроки отправки.',
     inputSchema: { type: 'object', properties: { url: { type: 'string' }, text: { type: 'string' }, attach_item: { type: 'boolean', description: 'Сначала отправить карточку товара (боты магазинов часто просят «发个链接»)' } }, required: ['url'] } },
+  { name: 'tb_checkout_preview', description: 'Предпросмотр заказа по cart_ids из tb_cart: открывает страницу подтверждения, возвращает адрес (регион, маскированный телефон), скидки, срок отправки и итог к оплате. Заказ НЕ создаётся.',
+    inputSchema: { type: 'object', properties: { cart_ids: { type: 'array', items: { type: 'string' } } }, required: ['cart_ids'] } },
+  { name: 'tb_checkout_submit', description: 'Создать заказ (нажать 提交订单). ВЫЗЫВАТЬ ТОЛЬКО после явного «да» пользователя на конкретные товары и сумму из tb_checkout_preview. Проверяет, что итог равен expected_total, иначе не создаёт. Оплату НЕ делает: заказ остаётся «待付款», пользователь платит сам.',
+    inputSchema: { type: 'object', properties: { cart_ids: { type: 'array', items: { type: 'string' } }, expected_total: { type: 'number' } }, required: ['cart_ids', 'expected_total'] } },
 ];
 
-const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_image_search: imageSearch, tb_item: item, tb_compare: compare, tb_cart: cart, tb_cart_add: cartAdd, tb_cart_remove: cartRemove, tb_chats: chats, tb_read_chat: readChat, tb_send: send };
+const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_image_search: imageSearch, tb_item: item, tb_compare: compare, tb_cart: cart, tb_cart_add: cartAdd, tb_cart_remove: cartRemove, tb_chats: chats, tb_read_chat: readChat, tb_send: send, tb_checkout_preview: checkoutPreview, tb_checkout_submit: checkoutSubmit };
 
 const server = new Server({ name: 'mcp-taobao', version: '0.1.0' }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
