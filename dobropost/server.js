@@ -185,6 +185,60 @@ async function createItem({ track, name, url, price_cny, qty = 1, photo, comment
   return { success: ok, track, api: resp, page: p.url(), errors: after, screenshot: shot };
 }
 
+// ---------- калькулятор доставки ----------
+// Тарифы и цены услуг — из API кабинета (то же, что видит sklad.dobropost.com/calc).
+// Объёмный вес по их правилам: 1 м³ = 167 кг (учитывается только на «Экспрессе»).
+async function cbrRates() {
+  try { const r = await fetch('https://www.cbr-xml-daily.ru/daily_json.js'); const v = (await r.json()).Valute; return { EUR: v.EUR.Value, CNY: v.CNY.Value / v.CNY.Nominal }; }
+  catch { return null; }
+}
+const priceInName = (n) => Number((String(n).match(/(\d+)\s*₽/) || [])[1] || 0);
+
+async function calc({ weight_kg, length_cm, width_cm, height_cm, item_price_rub, item_price_cny, items = 1, city = 'Москв', crate = false, with_check = false }) {
+  if (!(weight_kg > 0)) throw new Error('Нужен weight_kg (вес с упаковкой)');
+  const p = await cabinet('/dashboard');
+  const t = await apiGet(p, `${API}/delivery-transport/calculate?offset=100`);
+  if (t.status !== 200) throw new Error(`tariffs HTTP ${t.status}`);
+  const svc = {};
+  for (const n of [1, 2]) { const r = await apiGet(p, `${API}/additional-service/e-object-type/${n}`); if (r.status === 200) for (const x of JSON.parse(r.text).data || []) svc[x.id] = { name: x.title || x.name, price: priceInName([x.name, x.title, x.description].join(' ')) }; }
+  const cityRe = new RegExp(city.replace(/[.*+?^${}()|[\]\\]/g, ''), 'i');
+  const msk = /москв/i.test(city);
+  const tariffs = JSON.parse(t.text).data.filter(x => x.isActive && (cityRe.test(x.title) || (msk && /MSK/.test(x.title))));
+  const vol = length_cm && width_cm && height_cm ? Math.round(length_cm * width_cm * height_cm / 1e6 * 167 * 10) / 10 : null;
+  const rates = await cbrRates();
+  const priceRub = item_price_rub ?? (item_price_cny && rates ? Math.round(item_price_cny * rates.CNY) : null);
+  const extras = [];
+  if (crate) extras.push({ name: svc[15]?.name || 'Обрешётка посылки', rub: svc[15]?.price ?? 299 });
+  if (with_check || items > 1) extras.push({ name: (svc[1]?.name || 'Проверка товара') + (items > 1 && !with_check ? ' — обязательна при 2+ товарах' : ''), rub: (svc[1]?.price ?? 100) * items });
+  const extrasRub = extras.reduce((a, x) => a + x.rub, 0);
+  let customs = null;
+  if (priceRub && rates) {
+    const eur = priceRub / rates.EUR / Math.max(items, 1); // лимит 200 € — на каждый товар
+    const over = Math.max(0, eur - 200) * Math.max(items, 1);
+    customs = { itemEur: Math.round(eur), overEur: Math.round(over), approxRub: Math.round(over * 0.3 * rates.EUR), note: 'по сайту DobroPost: 20% НДС + 10% пошлины с превышения 200 € на товар; оценка' };
+  }
+  const warnings = [];
+  if (weight_kg > 31) warnings.push('Больше 31 кг на посылку — DobroPost считает это коммерческой партией, нужно делить на несколько посылок');
+  const options = tariffs.map(x => {
+    const dt = x.deliveryTariff; const per = dt.pricePerUnit; const min = dt.minTariffPerMeasureQty || 1;
+    const express = x.type === 'EXPRESS';
+    const charge = Math.max(min, express && vol ? Math.max(weight_kg, vol) : weight_kg);
+    const heavyOk = x.type !== 'HEAVY' || (weight_kg >= 5 && weight_kg <= 30 && items === 1);
+    const delivery = Math.round(charge * per);
+    return {
+      tariff: x.title, type: x.type, days: `${x.minPeriod}-${x.maxPeriod}`, rubPerKg: per, chargeableKg: charge,
+      delivery, total: delivery + extrasRub + (customs?.approxRub || 0), available: heavyOk,
+      ...(heavyOk ? {} : { why: '«Тяжёлая посылка» — только 5–30 кг и один товар' }),
+      lastMile: [...new Set((x.lastMileTariffs || []).filter(l => l.lastMileOperator?.status !== 'INACTIVE').map(l => `${l.lastMileOperator?.name || l.name} (${l.lastMileDeliveryMethod?.name || ''})`))],
+    };
+  }).sort((a, b) => (b.available - a.available) || a.total - b.total);
+  return {
+    success: true, currency: 'RUB', weightKg: weight_kg, volumeWeightKg: vol, itemPriceRub: priceRub, extras, customs, warnings, options,
+    insurance: 'Бесплатная, но по оферте п. 7.1.3 компенсация не больше 7 990 ₽ за товар; за бой при плохой упаковке не отвечают (п. 8.2)',
+    rates: rates ? { EUR: Math.round(rates.EUR * 100) / 100, CNY: Math.round(rates.CNY * 1000) / 1000 } : null,
+  };
+}
+
 const tools = [
   { name: 'dp_status', description: 'Залогинен ли профиль DobroPost.', inputSchema: { type: 'object', properties: {} } },
   { name: 'dp_login', description: 'Открыть окно браузера для входа в личный кабинет DobroPost (логин и пароль вводит пользователь). Нужен один раз.', inputSchema: { type: 'object', properties: { timeout_min: { type: 'number' } } } },
@@ -192,8 +246,10 @@ const tools = [
     inputSchema: { type: 'object', properties: { status_ids: { type: 'string' }, limit: { type: 'number' } } } },
   { name: 'dp_create_item', description: 'Завести карточку входящей посылки («Товары» → «Ожидаются» → «Создать товар»): трек продавца, название по-русски (4+ слов, ≤60 символов), ссылка, цена за шт в ¥, количество, фото (URL/путь). Без проверки и без «посылки в один клик» по умолчанию. dry_run=true — только заполнить и сделать скриншот. Дубли по треку+ссылке не создаёт.',
     inputSchema: { type: 'object', properties: { track: { type: 'string' }, name: { type: 'string' }, url: { type: 'string' }, price_cny: { type: 'number' }, qty: { type: 'number' }, photo: { type: 'string' }, comment: { type: 'string' }, with_check: { type: 'boolean' }, one_click_parcel: { type: 'boolean' }, dry_run: { type: 'boolean' } }, required: ['track', 'name', 'url', 'photo'] } },
+  { name: 'dp_calc', description: 'Калькулятор доставки DobroPost из Китая: все действующие тарифы для города (по умолчанию Москва) — цена по весу (на «Экспрессе» с объёмным весом 1 м³ = 167 кг), допуслуги (обрешётка 299 ₽, проверка товара), оценка таможни сверх 200 € на товар, ограничения (31 кг, «Тяжёлая» 5–30 кг), условия страховки. Цена товара — в ₽ или ¥ (по курсу ЦБ).',
+    inputSchema: { type: 'object', properties: { weight_kg: { type: 'number', description: 'Вес с упаковкой' }, length_cm: { type: 'number' }, width_cm: { type: 'number' }, height_cm: { type: 'number' }, item_price_rub: { type: 'number' }, item_price_cny: { type: 'number' }, items: { type: 'number', description: 'Сколько товаров в посылке' }, city: { type: 'string', description: 'Часть названия города, по умолчанию «Москв»' }, crate: { type: 'boolean', description: 'Деревянная обрешётка' }, with_check: { type: 'boolean' } }, required: ['weight_kg'] } },
 ];
-const handlers = { dp_status: status, dp_login: login, dp_goods: goods, dp_create_item: createItem };
+const handlers = { dp_status: status, dp_login: login, dp_goods: goods, dp_create_item: createItem, dp_calc: calc };
 
 const server = new Server({ name: 'mcp-dobropost', version: '0.1.0' }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));

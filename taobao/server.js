@@ -667,8 +667,14 @@ async function login({ timeout_min = 10, url }) {
     if (ctx !== c) return { success: false, error: 'Окно браузера закрыто до входа' };
     clearTimeout(idleTimer); // не даём таймеру простоя закрыть окно, пока человек входит
     const s = await isLoggedIn(c).catch(() => ({}));
-    const onLogin = c.pages().some(pp => /login\.taobao|passport/.test(pp.url()));
-    if (s.loggedIn && !onLogin) { await sleep(3000); await c.close(); ctx = null; return { success: true, loggedIn: true, nick: s.nick }; }
+    const onLogin = c.pages().some(pp => /login\.taobao|passport|punish|_____tmd_____/.test(pp.url()));
+    // Капча-слайдер (baxia/nocaptcha) может висеть поверх обычной страницы или в iframe — ждём, пока её пройдут
+    let captcha = false;
+    for (const pp of c.pages()) for (const fr of pp.frames()) {
+      if (/punish|nocaptcha|baxia/i.test(fr.url())) captcha = true;
+      else if (/nc_iconfont|baxia-dialog|请拖动|向右滑动|滑动验证|拖动到最右边/.test(await fr.content().catch(() => ''))) captcha = true;
+    }
+    if (s.loggedIn && !onLogin && !captcha) { await sleep(3000); await c.close(); ctx = null; return { success: true, loggedIn: true, nick: s.nick }; }
     await sleep(3000);
   }
   return { success: false, error: 'Вход не выполнен за отведённое время' };
