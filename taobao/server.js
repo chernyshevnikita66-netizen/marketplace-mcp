@@ -47,6 +47,16 @@ async function page() {
   return c.pages()[0] || c.newPage();
 }
 
+// Пауза между открытиями страниц: без неё Таобао после ~5 карточек подряд сбрасывает вход (_____tmd_____/login_jump).
+const GAP_MIN_MS = Number(process.env.TB_GAP_MIN_MS || 5000), GAP_MAX_MS = Number(process.env.TB_GAP_MAX_MS || 9000);
+let lastOpen = 0;
+async function pace() {
+  const gap = GAP_MIN_MS + Math.random() * (GAP_MAX_MS - GAP_MIN_MS);
+  const wait = lastOpen + gap - Date.now();
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  lastOpen = Date.now();
+}
+
 function rateLimit() {
   const now = Date.now();
   while (opened.length && now - opened[0] > 10 * 60 * 1000) opened.shift();
@@ -64,16 +74,36 @@ function parseJsonp(t) {
 
 function checkBlocked(p, html) {
   const u = p.url();
-  if (/login\.taobao\.com|login\.tmall\.com/.test(u)) throw new Error('Таобао требует вход. Вызови tb_login.');
+  if (/login\.taobao\.com|login\.tmall\.com/.test(u)) throw new Error('Таобао сбросил вход (антибот или истекла сессия). Вызови tb_login и войди по QR.');
   if (/punish|_____tmd_____|nocaptcha|baxia/i.test(u) || /nc_iconfont|baxia-dialog|滑动验证|请拖动/.test(html)) {
     throw new Error('Таобао показал слайдер-капчу. Вызови tb_login и пройди её в окне.');
   }
 }
 
+/** Антибот на карточках уводит на login_jump с кнопкой «快速进入» (быстрый вход в уже сохранённый аккаунт).
+ *  Жмём её и ждём возврата на исходную страницу. Пароль/QR не нужны; если кнопки нет — нужен tb_login. */
+async function quickEnter(p) {
+  if (!/login\.taobao\.com|login\.tmall\.com/.test(p.url())) return false;
+  const btn = p.getByText('快速进入', { exact: true }).first();
+  try { await btn.waitFor({ timeout: 8000 }); } catch { return false; }
+  await btn.click();
+  for (let i = 0; i < 30 && /login\.(taobao|tmall)\.com/.test(p.url()); i++) await p.waitForTimeout(500);
+  return !/login\.(taobao|tmall)\.com/.test(p.url());
+}
+
 /** goto с ретраями: Chrome иногда отдаёт ERR_SOCKET_NOT_CONNECTED сразу после старта. */
 async function gotoRetry(p, url) {
+  await pace();
   for (let a = 0; ; a++) {
-    try { return await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }); }
+    try {
+      const r = await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      // login_jump приходит редиректом через пару секунд после загрузки
+      for (let i = 0; i < 8 && !/login\.(taobao|tmall)\.com/.test(p.url()); i++) { if (!/item\.taobao|detail\.tmall/.test(url)) break; await p.waitForTimeout(400); }
+      if (/login\.(taobao|tmall)\.com/.test(p.url()) && !/login\.taobao\.com\/?$/.test(url)) {
+        if (await quickEnter(p)) await p.waitForLoadState('domcontentloaded').catch(() => { });
+      }
+      return r;
+    }
     catch (e) { if (a >= 2 || !/ERR_SOCKET_NOT_CONNECTED|ERR_NETWORK_CHANGED|ERR_CONNECTION/.test(e.message)) throw e; await p.waitForTimeout(2000); }
   }
 }
@@ -388,7 +418,7 @@ async function imFrame(p) {
 async function openItemChat(url) {
   const it = await item({ url, max_skus: 1 });
   if (!it.sellerUid) throw new Error('Не нашёл продавца у товара');
-  const u = `${IM}?gid=${it.id}&encryptUid=${encodeURIComponent(it.sellerUid)}&bizType=11001`;
+  const u = `${IM}?gid=${it.id}&encryptUid=${encodeURIComponent(it.sellerUid)}&bizType=11001&extraParams=${encodeURIComponent(JSON.stringify({ pageSource: 'taobao_pc', itemId: it.id, extParams: {} }))}`;
   rateLimit();
   const p = await page();
   await gotoRetry(p, u);
@@ -406,22 +436,28 @@ async function openItemChat(url) {
   return { p, f, it };
 }
 
-async function messages(f, max = 40) {
-  return f.evaluate((max) => {
-    const list = document.querySelector('.message-list'); if (!list) return [];
-    // Каждый прямой потомок — сообщение или разделитель времени. Сторону определяем по классам (right/self/mine = я).
-    const out = [];
-    for (const el of [...list.querySelectorAll(':scope > *, :scope > * > *')]) {
-      const t = (el.innerText || '').trim(); if (!t || t.length > 2000) continue;
-      const cls = String(el.className);
-      if (!/item|msg|message|bubble|time/i.test(cls)) continue;
-      const me = /right|self|mine|send|owner/i.test(cls) || !!el.querySelector('[class*=right],[class*=self],[class*=mine]');
-      out.push({ from: /time/i.test(cls) && t.length < 25 ? 'time' : (me ? 'me' : 'seller'), text: t.replace(/\n{2,}/g, '\n') });
+/** Разбор ленты: блоки «отправитель / YYYY-MM-DD HH:MM:SS / текст / [未读|已读]». */
+async function messages(f, max = 40, myNick = '') {
+  const raw = await f.locator('.message-list').first().innerText().catch(() => '');
+  const lines = raw.split('\n').map(x => x.replace(/\u0001/g, '').trim());
+  const ts = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/;
+  const out = [];
+  for (let i = 1; i < lines.length; i++) {
+    if (!ts.test(lines[i])) continue;
+    const sender = lines[i - 1];
+    const body = [];
+    for (let j = i + 1; j < lines.length && !(j + 1 < lines.length && ts.test(lines[j + 1])); j++) {
+      if (/^(未读|已读)$/.test(lines[j])) continue;
+      if (lines[j]) body.push(lines[j]);
     }
-    // убрать вложенные дубли
-    const seen = new Set(); const uniq = out.filter(m => { const k = m.text; if (seen.has(k)) return false; seen.add(k); return true; });
-    return uniq.slice(-max);
-  }, max);
+    out.push({ from: myNick && sender === myNick ? 'me' : 'seller', sender, at: lines[i], text: body.join('\n') });
+  }
+  return out.slice(-max);
+}
+
+async function myNick() {
+  const c = await getContext();
+  return (await isLoggedIn(c)).nick || '';
 }
 
 async function chats({ limit = 30 }) {
@@ -437,9 +473,9 @@ async function chats({ limit = 30 }) {
 
 async function readChat({ url, max = 40 }) {
   const { f, it } = await openItemChat(url);
-  const msgs = await messages(f, max);
-  const raw = msgs.length ? undefined : (await f.locator('.message-list').first().innerText()).slice(-3000);
-  return { success: true, itemId: it.id, shop: it.shop, messages: msgs, ...(raw !== undefined ? { raw } : {}) };
+  const msgs = await messages(f, max, await myNick());
+  const raw = msgs.length ? undefined : (await f.locator('.message-list').first().innerText().catch(() => '')).slice(-3000);
+  return { success: true, itemId: it.id, shop: it.shop, messages: msgs, ...(raw ? { raw } : {}) };
 }
 
 function logSent(rec) {
@@ -447,20 +483,33 @@ function logSent(rec) {
   log.push(rec); fs.writeFileSync(SENT_LOG, JSON.stringify(log.slice(-500), null, 1));
 }
 
-async function send({ url, text }) {
-  if (!text?.trim()) throw new Error('Пустой текст');
-  if (text.length > 500) throw new Error('Не больше 500 символов');
+async function send({ url, text, attach_item = false }) {
+  if (!text?.trim() && !attach_item) throw new Error('Пустой текст');
+  if (text && text.length > 500) throw new Error('Не больше 500 символов');
   const { p, f, it } = await openItemChat(url);
+  let itemSent = null;
+  if (attach_item) { // карточка товара кнопкой «发送宝贝链接»; ссылка текстом в веб-旺旺 не уходит
+    const before = (await f.locator('.message-list').first().innerText().catch(() => '')).length;
+    await f.locator('.goods-send-item').first().click({ force: true, timeout: 10000 });
+    for (let i = 0; i < 20 && itemSent === null; i++) { await p.waitForTimeout(500); if ((await f.locator('.message-list').first().innerText().catch(() => '')).length > before) itemSent = true; }
+    itemSent = !!itemSent;
+    if (!itemSent) await p.screenshot({ path: path.join(HOME, 'last-card-fail.png') }).catch(() => { });
+    if (itemSent) logSent({ at: new Date().toISOString(), itemId: it.id, shop: it.shop, text: '[карточка товара]' });
+    if (!text?.trim()) return { success: itemSent, itemId: it.id, shop: it.shop, itemCardSent: itemSent };
+  }
   const box = f.locator('pre.edit[contenteditable]').first();
   await box.click(); await p.keyboard.type(text, { delay: 15 });
   await p.waitForTimeout(400);
   await f.locator('button.send-btn').first().click();
-  await p.waitForTimeout(3000);
-  const hist = await f.locator('.message-list').first().innerText();
-  const left = (await box.innerText().catch(() => '')).trim();
-  const delivered = hist.includes(text.slice(0, 30)) && !left.includes(text.slice(0, 15));
+  let delivered = false;
+  for (let i = 0; i < 20 && !delivered; i++) {
+    await p.waitForTimeout(500);
+    const hist = await f.locator('.message-list').first().innerText().catch(() => '');
+    const left = (await box.innerText().catch(() => '')).trim();
+    delivered = hist.includes(text.slice(0, 20)) && !left.includes(text.slice(0, 15));
+  }
   if (delivered) logSent({ at: new Date().toISOString(), itemId: it.id, shop: it.shop, text });
-  return { success: delivered, itemId: it.id, shop: it.shop, ...(delivered ? {} : { error: 'Сообщение не появилось в чате, проверь вручную' }) };
+  return { success: delivered, itemId: it.id, shop: it.shop, ...(itemSent !== null ? { itemCardSent: itemSent } : {}), ...(delivered ? {} : { error: 'Сообщение не появилось в чате, проверь вручную' }) };
 }
 
 // ---------- вход ----------
@@ -470,10 +519,12 @@ async function isLoggedIn(c) {
   return { loggedIn: !!(get('unb') || get('_nk_') || get('lgc')) && !!get('cookie2'), nick: decodeURIComponent(get('_nk_') || get('lgc') || '').replace(/\\u([\da-f]{4})/gi, (_, h) => String.fromCharCode(parseInt(h, 16))) || null };
 }
 
-async function login({ timeout_min = 10 }) {
+async function login({ timeout_min = 10, url }) {
   const c = await getContext({ headless: false, offscreen: false });
   const p = c.pages()[0] || await c.newPage();
-  await p.goto('https://login.taobao.com/', { waitUntil: 'domcontentloaded' });
+  // url: страница, которая уводит на login_jump (антибот на карточках) — вход проходится прямо там
+  await gotoRetry(p, url || 'https://login.taobao.com/');
+  if (url) await p.waitForTimeout(4000);
   const until = Date.now() + timeout_min * 60000;
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
   while (Date.now() < until) {
@@ -495,7 +546,7 @@ async function status() {
 // ---------- MCP ----------
 const tools = [
   { name: 'tb_status', description: 'Проверить, залогинен ли профиль Taobao.', inputSchema: { type: 'object', properties: {} } },
-  { name: 'tb_login', description: 'Открыть окно браузера для входа в Taobao (QR в приложении Taobao или SMS, вводит пользователь). Также для прохождения слайдер-капчи.', inputSchema: { type: 'object', properties: { timeout_min: { type: 'number' } } } },
+  { name: 'tb_login', description: 'Открыть окно браузера для входа в Taobao (QR в приложении Taobao или SMS, вводит пользователь). Также для прохождения слайдер-капчи. Если карточки уводят на вход (login_jump) — передай url этой карточки, вход пройдётся прямо на ней.', inputSchema: { type: 'object', properties: { timeout_min: { type: 'number' }, url: { type: 'string' } } } },
   { name: 'tb_search', description: 'Поиск на s.taobao.com: цена (CNY), продажи, магазин, город, ad=рекламное место, ссылка. Запрос пиши на китайском: русский текст пользователя переведи сам и, если нужно, сделай 2–3 варианта запроса. sort: default, price_asc, price_desc, orders.',
     inputSchema: { type: 'object', properties: { query: { type: 'string' }, page: { type: 'number' }, sort: { type: 'string', enum: ['default', 'price_asc', 'price_desc', 'orders'] }, price_min: { type: 'number' }, price_max: { type: 'number' }, limit: { type: 'number' } }, required: ['query'] } },
   { name: 'tb_image_search', description: 'Поиск по фото-референсу (拍立淘): локальный путь или URL картинки → похожие товары с ценой, продажами, магазином, картинкой. Первым часто идёт тот же товар.',
@@ -514,7 +565,7 @@ const tools = [
   { name: 'tb_read_chat', description: 'Переписка с продавцом товара (по ссылке на товар): сообщения me/seller.',
     inputSchema: { type: 'object', properties: { url: { type: 'string' }, max: { type: 'number' } }, required: ['url'] } },
   { name: 'tb_send', description: 'Написать продавцу товара в 旺旺. ВЫЗЫВАТЬ ТОЛЬКО после подтверждения текста пользователем. Пиши по-китайски коротко (перевод — твой), например про замеры, наличие размера, сроки отправки.',
-    inputSchema: { type: 'object', properties: { url: { type: 'string' }, text: { type: 'string' } }, required: ['url', 'text'] } },
+    inputSchema: { type: 'object', properties: { url: { type: 'string' }, text: { type: 'string' }, attach_item: { type: 'boolean', description: 'Сначала отправить карточку товара (боты магазинов часто просят «发个链接»)' } }, required: ['url'] } },
 ];
 
 const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_image_search: imageSearch, tb_item: item, tb_compare: compare, tb_cart: cart, tb_cart_add: cartAdd, tb_cart_remove: cartRemove, tb_chats: chats, tb_read_chat: readChat, tb_send: send };
