@@ -12,6 +12,7 @@ import { chromium } from 'playwright';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { execFileSync } from 'child_process';
 
 const HOME = path.join(os.homedir(), '.mcp-taobao');
 const PROFILE = process.env.TB_PROFILE || path.join(HOME, 'profile');
@@ -69,6 +70,14 @@ function checkBlocked(p, html) {
   }
 }
 
+/** goto с ретраями: Chrome иногда отдаёт ERR_SOCKET_NOT_CONNECTED сразу после старта. */
+async function gotoRetry(p, url) {
+  for (let a = 0; ; a++) {
+    try { return await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }); }
+    catch (e) { if (a >= 2 || !/ERR_SOCKET_NOT_CONNECTED|ERR_NETWORK_CHANGED|ERR_CONNECTION/.test(e.message)) throw e; await p.waitForTimeout(2000); }
+  }
+}
+
 /** Открыть url и собрать ответы mtop, чьё имя API подходит под re. */
 async function openAndCapture(url, re, { waitMs = 15000, scroll = 0, want = () => true } = {}) {
   rateLimit();
@@ -80,10 +89,7 @@ async function openAndCapture(url, re, { waitMs = 15000, scroll = 0, want = () =
   };
   p.on('response', onResp);
   try {
-    for (let a = 0; ; a++) { // Chrome иногда отдаёт ERR_SOCKET_NOT_CONNECTED сразу после старта
-      try { await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }); break; }
-      catch (e) { if (a >= 2 || !/ERR_SOCKET_NOT_CONNECTED|ERR_NETWORK_CHANGED|ERR_CONNECTION/.test(e.message)) throw e; await p.waitForTimeout(2000); }
-    }
+    await gotoRetry(p, url);
     const until = Date.now() + waitMs;
     while (!got.length && Date.now() < until) await p.waitForTimeout(500);
     for (let i = 0; i < scroll; i++) { await p.mouse.wheel(0, 2500); await p.waitForTimeout(600); }
@@ -101,6 +107,29 @@ const salesNum = (s) => { // "1万+人付款", "500+人收货"
 };
 const itemIdOf = (s) => String(s).match(/[?&]id=(\d{6,})/)?.[1] || String(s).match(/^(\d{6,})$/)?.[1] || String(s).match(/(\d{10,})/)?.[1];
 
+function mapItems(arr) {
+  return arr.map(x => ({
+    id: String(x.item_id || x.nid || ''),
+    url: x.item_id ? `https://item.taobao.com/item.htm?id=${x.item_id}` : (x.auctionURL || ''),
+    title: String(x.title || '').replace(/<[^>]+>/g, ''),
+    price: num(x.priceShow?.price ?? x.price),
+    priceNote: x.priceShow?.priceDesc || '', // 优惠后 = цена после купонов, в карточке может быть выше
+    sales: x.realSales || '',
+    shop: x.shopInfo?.title || x.nick || '',
+    location: x.procity || '',
+    image: x.pic_path || '',
+    ad: x.isP4p === 'true',
+  })).filter(i => i.id && i.price);
+}
+
+function sortFilter(items, { sort, price_min, price_max }) {
+  const out = items.filter(i => (!price_min || i.price >= price_min) && (!price_max || i.price <= price_max));
+  if (sort === 'price_asc') out.sort((a, b) => a.price - b.price);
+  if (sort === 'price_desc') out.sort((a, b) => b.price - a.price);
+  if (sort === 'orders') out.sort((a, b) => salesNum(b.sales) - salesNum(a.sales));
+  return out;
+}
+
 // ---------- поиск ----------
 async function search({ query, page: pg = 1, sort = 'default', price_min, price_max, limit = 48 }) {
   if (!query) throw new Error('Пустой запрос');
@@ -115,17 +144,7 @@ async function search({ query, page: pg = 1, sort = 'default', price_min, price_
     const a = g?.data?.itemsArray;
     if (Array.isArray(a) && a.length) arr = arr.concat(a);
   }
-  let items = arr.map(x => ({
-    id: String(x.item_id || x.nid || ''),
-    url: x.item_id ? `https://item.taobao.com/item.htm?id=${x.item_id}` : (x.auctionURL || ''),
-    title: String(x.title || '').replace(/<[^>]+>/g, ''),
-    price: num(x.priceShow?.price ?? x.price),
-    priceNote: x.priceShow?.priceDesc || '', // 优惠后 = цена после купонов, в карточке может быть выше
-    sales: x.realSales || '',
-    shop: x.shopInfo?.title || x.nick || '',
-    location: x.procity || '',
-    ad: x.isP4p === 'true',
-  })).filter(i => i.id && i.price);
+  let items = mapItems(arr);
   if (!items.length) {
     // запасной вариант: DOM
     items = await p.$$eval('a[href*="item.htm"], a[href*="detail.tmall.com"]', as => as.map(a => ({
@@ -137,11 +156,56 @@ async function search({ query, page: pg = 1, sort = 'default', price_min, price_
     }).filter(i => i.id && i.price));
     const seen = new Set(); items = items.filter(i => !seen.has(i.id) && seen.add(i.id));
   }
-  let out = items.filter(i => (!price_min || i.price >= price_min) && (!price_max || i.price <= price_max));
-  if (sort === 'price_asc') out.sort((a, b) => a.price - b.price);
-  if (sort === 'price_desc') out.sort((a, b) => b.price - a.price);
-  if (sort === 'orders') out.sort((a, b) => salesNum(b.sales) - salesNum(a.sales));
+  const out = sortFilter(items, { sort, price_min, price_max });
   return { success: true, query, page: pg, currency: 'CNY', count: out.length, items: out.slice(0, limit) };
+}
+
+// ---------- поиск по фото (拍立淘) ----------
+/** Локальный путь или URL картинки → путь к JPEG/PNG (Таобао не берёт webp/heic). */
+async function prepImage(image) {
+  let src = image;
+  if (/^https?:\/\//.test(image)) {
+    const r = await fetch(image, { headers: { 'user-agent': 'Mozilla/5.0' } });
+    if (!r.ok) throw new Error(`Не скачал картинку: HTTP ${r.status}`);
+    src = path.join(os.tmpdir(), `tb-ref-${Date.now()}`);
+    fs.writeFileSync(src, Buffer.from(await r.arrayBuffer()));
+  }
+  src = src.replace(/^~(?=\/)/, os.homedir());
+  if (!fs.existsSync(src)) throw new Error(`Нет файла ${src}`);
+  const head = fs.readFileSync(src).subarray(0, 12);
+  const isJpg = head[0] === 0xff && head[1] === 0xd8, isPng = head[0] === 0x89 && head[1] === 0x50;
+  if (isJpg || isPng) return src;
+  const out = path.join(os.tmpdir(), `tb-ref-${Date.now()}.jpg`);
+  execFileSync('sips', ['-s', 'format', 'jpeg', '-Z', '1600', src, '--out', out], { stdio: 'ignore' }); // macOS
+  return out;
+}
+
+async function imageSearch({ image, sort = 'default', price_min, price_max, limit = 48 }) {
+  if (!image) throw new Error('Нужен путь к картинке или URL');
+  const file = await prepImage(image);
+  rateLimit();
+  const p = await page();
+  const got = [];
+  const onResp = async (r) => {
+    if (!/mtop\.relationrecommend\.wirelessrecommend\.recommend\//i.test(r.url())) return;
+    try { const j = parseJsonp(await r.text()); if (j?.data?.pltInfo && j.data.itemsArray?.length) got.push(j); } catch { }
+  };
+  await gotoRetry(p, 'https://s.taobao.com/search?q=%E8%A1%A3%E6%9C%8D&tab=all');
+  await p.locator('.image-search-icon-wrapper').first().waitFor({ timeout: 20000 }).catch(() => { });
+  checkBlocked(p, (await p.content()).slice(0, 30000));
+  await p.click('.image-search-icon-wrapper');
+  const [fc] = await Promise.all([p.waitForEvent('filechooser', { timeout: 10000 }), p.getByText('上传图片', { exact: true }).click()]);
+  await fc.setFiles(file);
+  await p.waitForTimeout(2500);
+  p.on('response', onResp);
+  try {
+    await p.locator('[class*=image-search-context] >> text=搜索').last().click();
+    const until = Date.now() + 25000;
+    while (!got.length && Date.now() < until) await p.waitForTimeout(500);
+  } finally { p.off('response', onResp); }
+  if (!got.length) { checkBlocked(p, (await p.content()).slice(0, 30000)); throw new Error('Поиск по фото не вернул товары'); }
+  const items = sortFilter(mapItems(got.flatMap(g => g.data.itemsArray)), { sort, price_min, price_max });
+  return { success: true, image, currency: 'CNY', count: items.length, items: items.slice(0, limit) };
 }
 
 // ---------- карточка ----------
@@ -173,7 +237,7 @@ async function item({ url, max_skus = 80 }) {
   const skus = (d.skuBase?.skus || []).slice(0, max_skus).map(s => {
     const info = s2i[s.skuId] || {};
     return {
-      skuId: s.skuId,
+      skuId: s.skuId, propPath: s.propPath,
       options: String(s.propPath || '').split(';').map(k => valName[k] || k).join('; '),
       price: num(info.subPrice?.priceText ?? info.price?.priceText),
       oldPrice: info.subPrice ? num(info.price?.priceText) : null,
@@ -187,12 +251,216 @@ async function item({ url, max_skus = 80 }) {
     price: main.subPrice?.priceText || main.price?.priceText,
     oldPrice: main.subPrice ? main.price?.priceText : null,
     sales: d.item?.vagueSellCount || d.componentsVO?.headVO?.salesDesc || null,
-    shop: d.seller?.shopName, sellerNick: d.seller?.sellerNick, sellerType: d.seller?.sellerType === 'B' ? 'Tmall' : 'Taobao', shopUrl: d.seller?.pcShopUrl || d.seller?.shopUrl,
+    shopScores: Object.fromEntries((d.seller?.evaluates || []).map(e => [e.type, `${String(e.score).trim()} ${e.levelText || ''}`.trim()])),
+    shop: d.seller?.shopName, sellerNick: d.seller?.sellerNick, sellerUid: d.seller?.encryptUid, sellerType: d.seller?.sellerType === 'B' ? 'Tmall' : 'Taobao', shopUrl: d.seller?.pcShopUrl || d.seller?.shopUrl,
     options: props.map(pr => ({ name: pr.name, values: (pr.values || []).map(v => v.name) })),
     skus,
     guarantees: [...new Set((d.componentsVO?.extensionInfoVO?.infos || []).filter(i => i.type === 'GUARANTEE').flatMap(i => (i.items || []).flatMap(x => x.text || [])))],
     shipping: s2i['0']?.logisticsTime || null,
   };
+}
+
+// ---------- сравнение ----------
+async function compare({ urls, size }) {
+  if (!Array.isArray(urls) || urls.length < 2) throw new Error('Нужно 2+ ссылки');
+  if (urls.length > 10) throw new Error('Не больше 10 товаров за раз');
+  const rows = [];
+  for (const u of urls) {
+    try {
+      const it = await item({ url: u, max_skus: 400 });
+      const inStock = it.skus.filter(s => !(typeof s.stock === 'number' && s.stock <= 0));
+      const prices = inStock.map(s => s.price).filter(Boolean);
+      const sizeOpt = it.options.find(o => /尺码|码|size|鞋码|尺寸/i.test(o.name));
+      const sizesInStock = sizeOpt ? [...new Set(inStock.flatMap(s => s.options.split('; ').filter(x => x.startsWith(sizeOpt.name + ':')).map(x => x.split(': ')[1])))] : [];
+      rows.push({
+        id: it.id, url: it.url, title: it.title, shop: it.shop, shopType: it.sellerType, shopScores: it.shopScores,
+        priceMin: prices.length ? Math.min(...prices) : num(it.price), priceMax: prices.length ? Math.max(...prices) : num(it.price),
+        colors: it.options.find(o => /颜色|color|色/i.test(o.name))?.values || [],
+        sizesInStock, hasSize: size ? sizesInStock.some(x => String(x).toUpperCase().includes(String(size).toUpperCase())) : undefined,
+        shipping: it.shipping, guarantees: it.guarantees,
+      });
+    } catch (e) { rows.push({ url: u, error: e.message }); }
+  }
+  const ok = rows.filter(r => !r.error && r.priceMin);
+  const cheapest = ok.sort((a, b) => a.priceMin - b.priceMin)[0];
+  return { success: true, currency: 'CNY', cheapest: cheapest ? { id: cheapest.id, priceMin: cheapest.priceMin } : null, items: rows };
+}
+
+// ---------- корзина ----------
+async function cart({ limit = 100 }) {
+  const { got } = await openAndCapture('https://cart.taobao.com/cart.htm', /mtop\.trade\.query\.bag/i, { waitMs: 20000, want: j => !!j?.data?.data });
+  if (!got.length) throw new Error('Не получил корзину');
+  const d = got[got.length - 1].data.data;
+  const items = Object.keys(d).filter(k => /^item_/.test(k)).map(k => d[k].fields).filter(f => f?.cartId).map(f => ({
+    cartId: f.cartId, itemId: f.itemId, url: `https://item.taobao.com/item.htm?id=${f.itemId}`,
+    title: f.title, shop: f.shopTitle, sku: f.sku?.title || '', skuId: f.sku?.skuId,
+    quantity: f.quantity, price: f.pay?.now != null ? f.pay.now / 100 : null,
+    priceAfterShopDiscount: f.pay?.shopPromotionPriceTitle || null,
+    invalid: !!f.isInvalid, tags: (f.tags || []).map(t => t.text).filter(Boolean),
+  }));
+  const total = items.filter(i => !i.invalid).reduce((a, i) => a + (i.price || 0) * (i.quantity || 1), 0);
+  return { success: true, currency: 'CNY', count: items.length, total: Math.round(total * 100) / 100, items: items.slice(0, limit) };
+}
+
+/** Найти SKU по skuId или по тексту вариантов ("黑色 42" / "42"). */
+function pickSku(it, { sku_id, options }) {
+  if (sku_id) { const s = it.skus.find(x => String(x.skuId) === String(sku_id)); if (!s) throw new Error(`Нет SKU ${sku_id}`); return s; }
+  if (!it.skus.length) return null; // товар без вариантов
+  if (!options) throw new Error('Укажи options (например "黑色 42") или sku_id. Варианты: ' + it.options.map(o => `${o.name}: ${o.values.join(', ')}`).join(' | '));
+  const want = String(options).split(/[\s,;/]+/).filter(Boolean).map(x => x.toLowerCase());
+  const vals = (s) => s.options.split('; ').map(x => x.split(': ').slice(1).join(': ').toLowerCase());
+  let m = it.skus.filter(s => want.every(w => vals(s).some(v => v === w)));
+  if (!m.length) m = it.skus.filter(s => want.every(w => vals(s).some(v => v.includes(w))));
+  if (m.length !== 1) throw new Error(m.length ? `Неоднозначно, подходят: ${m.slice(0, 8).map(s => s.options).join(' | ')}` : `Не нашёл вариант "${options}". Есть: ${it.options.map(o => `${o.name}: ${o.values.join(', ')}`).join(' | ')}`);
+  return m[0];
+}
+
+async function cartAdd({ url, sku_id, options, quantity = 1 }) {
+  const it = await item({ url, max_skus: 1000 });
+  const sku = pickSku(it, { sku_id, options });
+  if (sku && typeof sku.stock === 'number' && sku.stock < quantity) throw new Error(`Нет в наличии: ${sku.options}, остаток ${sku.stock}`);
+  const p = await page();
+  if (!p.url().includes(it.id)) throw new Error('Страница товара потерялась, повтори');
+  if (sku) for (const pv of String(sku.propPath).split(';')) {
+    const vid = pv.split(':')[1];
+    const el = p.locator(`[data-vid="${vid}"]`).first();
+    await el.waitFor({ timeout: 10000 });
+    if (!/isSelected/i.test(await el.getAttribute('class') || '')) { await el.click(); await p.waitForTimeout(700); }
+  }
+  if (quantity > 1) {
+    const q = p.locator('input[class*=countValue], input[class*=quantity], [class*=Quantity] input').first();
+    if (await q.count()) { await q.fill(String(quantity)); await p.waitForTimeout(500); } else throw new Error('Не нашёл поле количества, добавь по одному');
+  }
+  let res = null;
+  const onResp = async (r) => { if (/mtop\.trade\.addbag/i.test(r.url())) { try { res = parseJsonp(await r.text()); } catch { } } };
+  p.on('response', onResp);
+  try {
+    await p.locator('button').filter({ hasText: /^加入购物车$/ }).first().click();
+    const until = Date.now() + 15000;
+    while (!res && Date.now() < until) await p.waitForTimeout(400);
+  } finally { p.off('response', onResp); }
+  if (!res) throw new Error('Таобао не ответил на добавление (возможно, нужен выбор ещё одного параметра или капча)');
+  const ok = /SUCCESS/.test((res.ret || []).join(' '));
+  return { success: ok, itemId: it.id, title: it.title, sku: sku?.options || null, price: sku?.price ?? num(it.price), quantity, cartId: res.data?.cartId ? String(res.data.cartId) : null, message: res.data?.msg || (res.ret || []).join(' ') };
+}
+
+async function cartRemove({ cart_id, url }) {
+  if (!cart_id && !url) throw new Error('Нужен cart_id (из tb_cart) или ссылка на товар');
+  const list = await cart({});
+  const target = cart_id ? list.items.find(i => i.cartId === String(cart_id)) : list.items.find(i => i.itemId === itemIdOf(url));
+  if (!target) throw new Error('Такого товара в корзине нет');
+  const p = await page();
+  const marked = await p.evaluate(({ itemId, sku }) => {
+    const rows = [...document.querySelectorAll('[class*=cartItemInfoContainer]')].filter(r => r.querySelector(`a[href*="${itemId}"]`) && (!sku || r.innerText.replace(/\s/g, '').includes(sku.split(';').pop())));
+    if (rows.length !== 1) return rows.length;
+    const del = [...rows[0].querySelectorAll('*')].find(e => (e.innerText || '').trim() === '删除' && e.children.length === 0);
+    if (!del) return -1; del.setAttribute('data-mcp-del', '1'); return 1;
+  }, { itemId: target.itemId, sku: target.sku });
+  if (marked !== 1) throw new Error(`Не смог однозначно найти строку в корзине (${marked})`);
+  let res = null;
+  const onResp = async (r) => { if (/mtop\.trade\.(delete|remove|update)\w*bag|mtop\.trade\.bag\.\w*(del|update)/i.test(r.url())) { try { res = parseJsonp(await r.text()); } catch { } } };
+  p.on('response', onResp);
+  try {
+    await p.locator('[data-mcp-del="1"]').click();
+    await p.locator('button.ant-btn-primary').filter({ hasText: /^删\s*除$/ }).first().click({ timeout: 8000 });
+    const until = Date.now() + 10000;
+    while (!res && Date.now() < until) await p.waitForTimeout(400);
+  } finally { p.off('response', onResp); }
+  const after = await cart({});
+  const gone = !after.items.some(i => i.cartId === target.cartId);
+  return { success: gone, removed: { cartId: target.cartId, title: target.title, sku: target.sku }, api: res ? (res.ret || []).join(' ') : null, cartCount: after.count };
+}
+
+// ---------- чат с продавцом (旺旺, веб-версия) ----------
+const SENT_LOG = path.join(HOME, 'sent.json');
+const IM = 'https://market.m.taobao.com/app/im/chat/index.html';
+
+async function imFrame(p) {
+  for (let i = 0; i < 40; i++) {
+    const f = p.frames().find(x => /\/app\/im\/chat-core\//.test(x.url()));
+    if (f && await f.locator('.message-list, .ww_conversation').first().count().catch(() => 0)) return f;
+    await p.waitForTimeout(500);
+  }
+  checkBlocked(p, (await p.content()).slice(0, 30000));
+  throw new Error('Не открылся чат 旺旺');
+}
+
+async function openItemChat(url) {
+  const it = await item({ url, max_skus: 1 });
+  if (!it.sellerUid) throw new Error('Не нашёл продавца у товара');
+  const u = `${IM}?gid=${it.id}&encryptUid=${encodeURIComponent(it.sellerUid)}&bizType=11001`;
+  rateLimit();
+  const p = await page();
+  await gotoRetry(p, u);
+  const f = await imFrame(p);
+  // Диалог выбирается не сразу; если висит «您尚未选择联系人» — кликаем диалог магазина сами.
+  for (let i = 0; i < 30; i++) {
+    const t = await f.locator('.message-list, .ww_message').first().innerText().catch(() => '');
+    const hasEditor = await f.locator('pre.edit[contenteditable]').count().catch(() => 0);
+    if (hasEditor && !/尚未选择联系人/.test(t)) break;
+    if (i === 8 || i === 18) await f.locator('.conversation-item').filter({ hasText: it.shop || '' }).first().click().catch(() => { });
+    await p.waitForTimeout(500);
+  }
+  if (!await f.locator('pre.edit[contenteditable]').count()) throw new Error('Не открылся диалог с продавцом');
+  await p.waitForTimeout(2000); // история догружается
+  return { p, f, it };
+}
+
+async function messages(f, max = 40) {
+  return f.evaluate((max) => {
+    const list = document.querySelector('.message-list'); if (!list) return [];
+    // Каждый прямой потомок — сообщение или разделитель времени. Сторону определяем по классам (right/self/mine = я).
+    const out = [];
+    for (const el of [...list.querySelectorAll(':scope > *, :scope > * > *')]) {
+      const t = (el.innerText || '').trim(); if (!t || t.length > 2000) continue;
+      const cls = String(el.className);
+      if (!/item|msg|message|bubble|time/i.test(cls)) continue;
+      const me = /right|self|mine|send|owner/i.test(cls) || !!el.querySelector('[class*=right],[class*=self],[class*=mine]');
+      out.push({ from: /time/i.test(cls) && t.length < 25 ? 'time' : (me ? 'me' : 'seller'), text: t.replace(/\n{2,}/g, '\n') });
+    }
+    // убрать вложенные дубли
+    const seen = new Set(); const uniq = out.filter(m => { const k = m.text; if (seen.has(k)) return false; seen.add(k); return true; });
+    return uniq.slice(-max);
+  }, max);
+}
+
+async function chats({ limit = 30 }) {
+  rateLimit();
+  const p = await page();
+  await gotoRetry(p, IM);
+  const f = await imFrame(p);
+  for (let i = 0; i < 20 && !(await f.locator('.conversation-item').count()); i++) await p.waitForTimeout(500);
+  await p.waitForTimeout(1000);
+  const list = await f.$$eval('.conversation-item', els => els.map(e => e.innerText.split('\n').map(s => s.trim()).filter(Boolean)));
+  return { success: true, count: list.length, chats: list.slice(0, limit).map(l => ({ seller: l[0], time: l.find(x => /^\d{1,2}:\d{2}$|\d+[-/月]\d+|昨天|星期/.test(x)) || '', last: l.slice(1).filter(x => !/^\d{1,2}:\d{2}$/.test(x)).join(' ').slice(0, 200), unread: Number(l.find(x => /^\d{1,3}$/.test(x)) || 0) })) };
+}
+
+async function readChat({ url, max = 40 }) {
+  const { f, it } = await openItemChat(url);
+  const msgs = await messages(f, max);
+  const raw = msgs.length ? undefined : (await f.locator('.message-list').first().innerText()).slice(-3000);
+  return { success: true, itemId: it.id, shop: it.shop, messages: msgs, ...(raw !== undefined ? { raw } : {}) };
+}
+
+function logSent(rec) {
+  let log = []; try { log = JSON.parse(fs.readFileSync(SENT_LOG, 'utf8')); } catch { }
+  log.push(rec); fs.writeFileSync(SENT_LOG, JSON.stringify(log.slice(-500), null, 1));
+}
+
+async function send({ url, text }) {
+  if (!text?.trim()) throw new Error('Пустой текст');
+  if (text.length > 500) throw new Error('Не больше 500 символов');
+  const { p, f, it } = await openItemChat(url);
+  const box = f.locator('pre.edit[contenteditable]').first();
+  await box.click(); await p.keyboard.type(text, { delay: 15 });
+  await p.waitForTimeout(400);
+  await f.locator('button.send-btn').first().click();
+  await p.waitForTimeout(3000);
+  const hist = await f.locator('.message-list').first().innerText();
+  const left = (await box.innerText().catch(() => '')).trim();
+  const delivered = hist.includes(text.slice(0, 30)) && !left.includes(text.slice(0, 15));
+  if (delivered) logSent({ at: new Date().toISOString(), itemId: it.id, shop: it.shop, text });
+  return { success: delivered, itemId: it.id, shop: it.shop, ...(delivered ? {} : { error: 'Сообщение не появилось в чате, проверь вручную' }) };
 }
 
 // ---------- вход ----------
@@ -228,13 +496,28 @@ async function status() {
 const tools = [
   { name: 'tb_status', description: 'Проверить, залогинен ли профиль Taobao.', inputSchema: { type: 'object', properties: {} } },
   { name: 'tb_login', description: 'Открыть окно браузера для входа в Taobao (QR в приложении Taobao или SMS, вводит пользователь). Также для прохождения слайдер-капчи.', inputSchema: { type: 'object', properties: { timeout_min: { type: 'number' } } } },
-  { name: 'tb_search', description: 'Поиск на s.taobao.com: цена (CNY), продажи, магазин, город, ad=рекламное место, ссылка. Запрос лучше на китайском. sort: default, price_asc, price_desc, orders.',
+  { name: 'tb_search', description: 'Поиск на s.taobao.com: цена (CNY), продажи, магазин, город, ad=рекламное место, ссылка. Запрос пиши на китайском: русский текст пользователя переведи сам и, если нужно, сделай 2–3 варианта запроса. sort: default, price_asc, price_desc, orders.',
     inputSchema: { type: 'object', properties: { query: { type: 'string' }, page: { type: 'number' }, sort: { type: 'string', enum: ['default', 'price_asc', 'price_desc', 'orders'] }, price_min: { type: 'number' }, price_max: { type: 'number' }, limit: { type: 'number' } }, required: ['query'] } },
+  { name: 'tb_image_search', description: 'Поиск по фото-референсу (拍立淘): локальный путь или URL картинки → похожие товары с ценой, продажами, магазином, картинкой. Первым часто идёт тот же товар.',
+    inputSchema: { type: 'object', properties: { image: { type: 'string', description: 'Путь к файлу (jpg/png/webp/heic) или URL' }, sort: { type: 'string', enum: ['default', 'price_asc', 'price_desc', 'orders'] }, price_min: { type: 'number' }, price_max: { type: 'number' }, limit: { type: 'number' } }, required: ['image'] } },
   { name: 'tb_item', description: 'Карточка товара Taobao/Tmall: все варианты (SKU) с ценами в CNY и остатком, свойства, продажи, магазин.',
     inputSchema: { type: 'object', properties: { url: { type: 'string', description: 'Ссылка на товар или id' }, max_skus: { type: 'number' } }, required: ['url'] } },
+  { name: 'tb_compare', description: 'Сравнить 2–10 товаров: диапазон цен по вариантам в наличии, цвета, размеры в наличии, оценки магазина, срок отправки, гарантии (например, 7天无理由退货). size — проверить конкретный размер.',
+    inputSchema: { type: 'object', properties: { urls: { type: 'array', items: { type: 'string' } }, size: { type: 'string' } }, required: ['urls'] } },
+  { name: 'tb_cart', description: 'Корзина Таобао: товары (cartId, вариант, цена, количество, магазин), итог в CNY.',
+    inputSchema: { type: 'object', properties: { limit: { type: 'number' } } } },
+  { name: 'tb_cart_add', description: 'Добавить товар в корзину. Вариант: options текстом значений ("黑色 42", "XL") или sku_id из tb_item. Проверяет остаток. Это НЕ покупка; оформление и оплату делает пользователь.',
+    inputSchema: { type: 'object', properties: { url: { type: 'string' }, options: { type: 'string' }, sku_id: { type: 'string' }, quantity: { type: 'number' } }, required: ['url'] } },
+  { name: 'tb_cart_remove', description: 'Убрать товар из корзины по cart_id (из tb_cart) или ссылке на товар.',
+    inputSchema: { type: 'object', properties: { cart_id: { type: 'string' }, url: { type: 'string' } } } },
+  { name: 'tb_chats', description: 'Список диалогов 旺旺 с продавцами.', inputSchema: { type: 'object', properties: { limit: { type: 'number' } } } },
+  { name: 'tb_read_chat', description: 'Переписка с продавцом товара (по ссылке на товар): сообщения me/seller.',
+    inputSchema: { type: 'object', properties: { url: { type: 'string' }, max: { type: 'number' } }, required: ['url'] } },
+  { name: 'tb_send', description: 'Написать продавцу товара в 旺旺. ВЫЗЫВАТЬ ТОЛЬКО после подтверждения текста пользователем. Пиши по-китайски коротко (перевод — твой), например про замеры, наличие размера, сроки отправки.',
+    inputSchema: { type: 'object', properties: { url: { type: 'string' }, text: { type: 'string' } }, required: ['url', 'text'] } },
 ];
 
-const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_item: item };
+const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_image_search: imageSearch, tb_item: item, tb_compare: compare, tb_cart: cart, tb_cart_add: cartAdd, tb_cart_remove: cartRemove, tb_chats: chats, tb_read_chat: readChat, tb_send: send };
 
 const server = new Server({ name: 'mcp-taobao', version: '0.1.0' }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
