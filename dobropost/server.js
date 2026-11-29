@@ -1,0 +1,210 @@
+#!/usr/bin/env node
+/**
+ * MCP-сервер для DobroPost (sklad.dobropost.com): заводит карточки входящих посылок
+ * («Товары» → «Ожидаются» → «Создать товар») от аккаунта пользователя.
+ * Постоянный профиль браузера в ~/.mcp-dobropost/profile. Вход один раз через dp_login (логин/пароль вводит пользователь).
+ */
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { chromium } from 'playwright';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { execFileSync } from 'child_process';
+
+const BASE = 'https://sklad.dobropost.com';
+const HOME = path.join(os.homedir(), '.mcp-dobropost');
+const PROFILE = process.env.DP_PROFILE || path.join(HOME, 'profile');
+const IDLE_MS = 5 * 60 * 1000;
+fs.mkdirSync(HOME, { recursive: true });
+
+let ctx = null, ctxHeadless = true, idleTimer = null;
+
+async function getContext({ headless = process.env.DP_HEADLESS !== '0' } = {}) {
+  if (ctx && ctxHeadless !== headless) { await ctx.close().catch(() => { }); ctx = null; }
+  if (!ctx) {
+    ctx = await chromium.launchPersistentContext(PROFILE, {
+      headless, viewport: { width: 1366, height: 900 }, locale: 'ru-RU',
+      ...(process.env.DP_CHANNEL !== 'chromium' ? { channel: 'chrome' } : {}),
+      args: ['--disable-blink-features=AutomationControlled', '--disable-gpu'],
+    });
+    ctxHeadless = headless;
+    const me = ctx; me.on('close', () => { if (ctx === me) ctx = null; });
+  }
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => { ctx?.close().catch(() => { }); ctx = null; }, IDLE_MS);
+  return ctx;
+}
+
+async function page() { const c = await getContext(); return c.pages()[0] || c.newPage(); }
+
+async function gotoRetry(p, url) {
+  for (let a = 0; ; a++) {
+    try { return await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }); }
+    catch (e) { if (a >= 2 || !/ERR_SOCKET_NOT_CONNECTED|ERR_NETWORK_CHANGED|ERR_CONNECTION/.test(e.message)) throw e; await p.waitForTimeout(2000); }
+  }
+}
+
+const onLoginPage = (u) => /\/(login|registration)(\b|$|\?)/.test(u);
+
+async function login({ timeout_min = 15 }) {
+  const c = await getContext({ headless: false });
+  const p = c.pages()[0] || await c.newPage();
+  await gotoRetry(p, BASE + '/login');
+  const until = Date.now() + timeout_min * 60000;
+  while (Date.now() < until) {
+    if (ctx !== c) return { success: false, error: 'Окно браузера закрыто до входа' };
+    clearTimeout(idleTimer);
+    if (!onLoginPage(p.url()) && /dobropost\.com/.test(p.url())) { await p.waitForTimeout(3000); await c.close(); ctx = null; return { success: true, loggedIn: true }; }
+    await new Promise(r => setTimeout(r, 2000));
+  }
+  return { success: false, error: 'Вход не выполнен за отведённое время' };
+}
+
+async function status() {
+  const p = await page();
+  await gotoRetry(p, BASE + '/');
+  await p.waitForTimeout(2500);
+  return { success: true, loggedIn: !onLoginPage(p.url()), url: p.url(), profile: PROFILE };
+}
+
+// ---------- API кабинета (токен берём из localStorage сессии) ----------
+const API = 'https://api.dobropost.com/api';
+const CREATED_LOG = path.join(HOME, 'created.json');
+const readLog = () => { try { return JSON.parse(fs.readFileSync(CREATED_LOG, 'utf8')); } catch { return []; } };
+const writeLog = (rec) => { const l = readLog(); l.push(rec); fs.writeFileSync(CREATED_LOG, JSON.stringify(l.slice(-1000), null, 1)); };
+
+async function cabinet(pathname = '/dashboard') {
+  const p = await page();
+  await gotoRetry(p, BASE + pathname);
+  await p.waitForTimeout(2500);
+  if (onLoginPage(p.url())) throw new Error('DobroPost просит вход. Вызови dp_login.');
+  return p;
+}
+
+async function apiGet(p, url) {
+  return p.evaluate(async (url) => {
+    const raw = localStorage.getItem('sklad-token') || '';
+    let t = raw; try { const j = JSON.parse(raw); t = j.token || j.accessToken || raw; } catch { }
+    const r = await fetch(url, { headers: { authorization: 'Bearer ' + t } });
+    return { status: r.status, text: await r.text() };
+  }, url);
+}
+
+// Статусы «ожидаются» как в кабинете (products?section=waiting)
+const WAITING = '12,13,10,5,9';
+async function goods({ status_ids = WAITING, limit = 100 } = {}) {
+  const p = await cabinet('/dashboard');
+  const r = await apiGet(p, `${API}/client/my-goods?version=v3&offset=${limit}&page=1&statusId=${status_ids}`);
+  if (r.status !== 200) throw new Error(`my-goods HTTP ${r.status}`);
+  const j = JSON.parse(r.text);
+  return { success: true, total: j.totalElements, items: (j.data || []).slice(0, limit) };
+}
+
+/** Локальный путь или URL картинки → JPEG/PNG до 2 МБ. */
+async function prepPhoto(photo) {
+  let src = photo;
+  if (/^https?:\/\//.test(photo) || /^\/\//.test(photo)) {
+    const r = await fetch(photo.startsWith('//') ? 'https:' + photo : photo, { headers: { 'user-agent': 'Mozilla/5.0' } });
+    if (!r.ok) throw new Error(`Не скачал фото: HTTP ${r.status}`);
+    src = path.join(os.tmpdir(), `dp-photo-${Date.now()}`);
+    fs.writeFileSync(src, Buffer.from(await r.arrayBuffer()));
+  }
+  src = src.replace(/^~(?=\/)/, os.homedir());
+  if (!fs.existsSync(src)) throw new Error(`Нет файла ${src}`);
+  const out = path.join(os.tmpdir(), `dp-photo-${Date.now()}.jpg`);
+  execFileSync('sips', ['-s', 'format', 'jpeg', '-s', 'formatOptions', '80', '-Z', '1200', src, '--out', out], { stdio: 'ignore' }); // macOS: в JPEG, ≤1200px
+  if (fs.statSync(out).size > 2 * 1024 * 1024) throw new Error('Фото больше 2 МБ даже после сжатия');
+  return out;
+}
+
+/** Закрыть всплывающие MUI-окна (пояснения склада, промо). Возвращает их тексты. */
+async function closeModals(p) {
+  const notes = [];
+  for (let i = 0; i < 4; i++) {
+    const modal = p.locator('.MuiModal-root[role=presentation]').last();
+    if (!(await modal.count()) || !(await modal.isVisible().catch(() => false))) break;
+    const text = (await modal.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    const btns = await modal.locator('button').allInnerTexts().catch(() => []);
+    if (process.env.DP_DEBUG) console.error('MODAL', text.slice(0, 400), '| BTNS', JSON.stringify(btns));
+    notes.push(text.slice(0, 300));
+    const yes = modal.locator('button').filter({ hasText: /понятно|соглас|подтверд|продолжить|^ок$|хорошо|выбрать|закрыть/i }).first();
+    if (await yes.count()) await yes.click({ force: true }); else await p.keyboard.press('Escape');
+    await p.waitForTimeout(700);
+  }
+  return notes;
+}
+
+async function createItem({ track, name, url, price_cny, qty = 1, photo, comment = '', with_check = false, one_click_parcel = false, dry_run = false }) {
+  track = String(track || '').trim();
+  if (!/^[A-Za-z0-9-]{6,40}$/.test(track)) throw new Error('Нужен трек-номер продавца (латиница/цифры)');
+  if (!name || name.trim().split(/\s+/).length < 4) throw new Error('name: описание по-русски, минимум 4 слова (например «джинсы мужские чёрные клёш»)');
+  if (name.length > 60) throw new Error('name: не больше 60 символов');
+  if (!url) throw new Error('Нужна ссылка на товар');
+  if (!photo) throw new Error('Нужно фото товара (URL или путь)');
+  if (!dry_run && readLog().some(x => x.track === track && x.url === url)) throw new Error(`Карточка с треком ${track} и этой ссылкой уже заводилась (см. ${CREATED_LOG})`);
+  const file = await prepPhoto(photo);
+  let modalNote = [];
+  const p = await cabinet('/product/create?section=waiting');
+  await p.locator('input[name="incomingDeclaration"]').waitFor({ timeout: 20000 });
+  await p.locator('input[name="incomingDeclaration"]').fill(track);
+  await p.locator('input[name="goods.0.description"]').fill(name.trim());
+  await p.locator('input[name="goods.0.infoUrl"]').fill(url);
+  if (price_cny != null) await p.locator('input[name="goods.0.price"]').fill(String(price_cny));
+  await p.locator('input[name="goods.0.qty"]').fill(String(qty));
+  if (comment) await p.locator('textarea[name="goods.0.commentProduct"]').fill(comment.slice(0, 500));
+  await p.locator('input[name="goods.0.photoUrl"]').setInputFiles(file);
+  await p.waitForTimeout(2500); // загрузка фото
+  modalNote = await closeModals(p);
+  await p.locator('button').filter({ hasText: with_check ? /С проверкой/ : /Без проверки/ }).first().click();
+  modalNote = modalNote.concat(await closeModals(p));
+  await p.locator('button').filter({ hasText: one_click_parcel ? /^Создать посылку в один клик/ : /Не нужна посылка в один клик/ }).first().click();
+  await p.waitForTimeout(800);
+  modalNote = modalNote.concat(await closeModals(p));
+  const shot = path.join(HOME, `card-${track}${dry_run ? '-dry' : ''}.png`);
+  await p.screenshot({ path: shot, fullPage: true });
+  const errors = await p.$$eval('[class*=error], [class*=Error], .invalid-feedback', es => es.map(e => (e.innerText || '').trim()).filter(Boolean)).catch(() => []);
+  if (dry_run) return { success: true, dry_run: true, screenshot: shot, errors, modalNote };
+  let resp = null;
+  const onResp = async (r) => { if (/api\.dobropost\.com\/api\/.*(goods|product)/i.test(r.url()) && r.request().method() === 'POST') { resp = { status: r.status(), text: (await r.text().catch(() => '')).slice(0, 500) }; } };
+  p.on('response', onResp);
+  try {
+    await p.locator('button').filter({ hasText: /^\s*СОЗДАТЬ ТОВАР\s*$/i }).last().click();
+    for (let i = 0; i < 30 && !resp; i++) await p.waitForTimeout(500);
+  } finally { p.off('response', onResp); }
+  await p.waitForTimeout(2000);
+  const after = await p.$$eval('[class*=error], [class*=Error], .invalid-feedback', es => es.map(e => (e.innerText || '').trim()).filter(Boolean)).catch(() => []);
+  const ok = !!resp && resp.status >= 200 && resp.status < 300;
+  if (ok) writeLog({ at: new Date().toISOString(), track, name, url, price_cny, qty });
+  return { success: ok, track, api: resp, page: p.url(), errors: after, screenshot: shot };
+}
+
+const tools = [
+  { name: 'dp_status', description: 'Залогинен ли профиль DobroPost.', inputSchema: { type: 'object', properties: {} } },
+  { name: 'dp_login', description: 'Открыть окно браузера для входа в личный кабинет DobroPost (логин и пароль вводит пользователь). Нужен один раз.', inputSchema: { type: 'object', properties: { timeout_min: { type: 'number' } } } },
+  { name: 'dp_goods', description: 'Товары в кабинете DobroPost (по умолчанию «Ожидаются»). status_ids — коды статусов через запятую.',
+    inputSchema: { type: 'object', properties: { status_ids: { type: 'string' }, limit: { type: 'number' } } } },
+  { name: 'dp_create_item', description: 'Завести карточку входящей посылки («Товары» → «Ожидаются» → «Создать товар»): трек продавца, название по-русски (4+ слов, ≤60 символов), ссылка, цена за шт в ¥, количество, фото (URL/путь). Без проверки и без «посылки в один клик» по умолчанию. dry_run=true — только заполнить и сделать скриншот. Дубли по треку+ссылке не создаёт.',
+    inputSchema: { type: 'object', properties: { track: { type: 'string' }, name: { type: 'string' }, url: { type: 'string' }, price_cny: { type: 'number' }, qty: { type: 'number' }, photo: { type: 'string' }, comment: { type: 'string' }, with_check: { type: 'boolean' }, one_click_parcel: { type: 'boolean' }, dry_run: { type: 'boolean' } }, required: ['track', 'name', 'url', 'photo'] } },
+];
+const handlers = { dp_status: status, dp_login: login, dp_goods: goods, dp_create_item: createItem };
+
+const server = new Server({ name: 'mcp-dobropost', version: '0.1.0' }, { capabilities: { tools: {} } });
+server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+server.setRequestHandler(CallToolRequestSchema, async (req) => {
+  const { name, arguments: args = {} } = req.params;
+  try {
+    const h = handlers[name]; if (!h) throw new Error(`Неизвестный инструмент ${name}`);
+    return { content: [{ type: 'text', text: JSON.stringify(await h(args), null, 2) }] };
+  } catch (e) {
+    return { content: [{ type: 'text', text: JSON.stringify({ success: false, error: e.message }) }], isError: true };
+  }
+});
+
+if (process.argv[2] === 'cli') {
+  const res = await handlers[process.argv[3]](JSON.parse(process.argv[4] || '{}'));
+  console.log(JSON.stringify(res, null, 2)); await ctx?.close(); process.exit(0);
+} else {
+  await server.connect(new StdioServerTransport());
+}

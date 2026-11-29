@@ -603,6 +603,47 @@ async function checkoutSubmit({ cart_ids, expected_total }) {
   };
 }
 
+// ---------- заказы и трек-номера ----------
+const ORDER_TABS = { all: '', unpaid: 'waitPay', to_ship: 'waitSend', shipped: 'waitConfirm', to_rate: 'waitRate' };
+
+async function orders({ status = 'all', page: pg = 1, limit = 30 }) {
+  const tab = ORDER_TABS[status] ?? '';
+  const u = 'https://buyertrade.taobao.com/trade/itemlist/list_bought_items.htm' + (tab ? `?tabCode=${tab}` : '');
+  const { got } = await openAndCapture(u, /mtop\.taobao\.order\.queryboughtlistv2/i, { waitMs: 20000, want: j => !!j?.data?.data });
+  if (!got.length) throw new Error('Не получил список заказов');
+  const dd = got[got.length - 1].data.data;
+  const out = [];
+  for (const k of Object.keys(dd).filter(k => /^shopInfo_/.test(k))) {
+    const sh = dd[k].fields || {}; const id = sh.orderId;
+    const items = Object.keys(dd).filter(x => x.startsWith(`orderItemInfo_${id}_`)).map(x => dd[x].fields?.item).filter(Boolean).map(it => ({
+      itemId: it.itemId, url: `https://item.taobao.com/item.htm?id=${it.itemId}`, title: it.title, sku: it.skuText || (it.skuInfo || []).map(s => s.skuValue).join(' '),
+      quantity: Number(it.quantity || 1), paid: num(it.priceInfo?.actualTotalFee || it.priceInfo?.promotion), pic: it.pic ? 'https:' + it.pic.replace(/^https?:/, '').replace(/_\d+x\d+\.jpg$/, '') : '',
+    }));
+    const pay = dd[`orderPayment_${id}`]?.fields;
+    const ops = (dd[`operations_${id}`]?.fields?.values || []).map(o => o.name);
+    out.push({ orderId: id, created: sh.createTime, shop: sh.shopName, status: sh.tradeTitle, paid: num(pay?.actualFee?.value), canTrack: ops.includes('查看物流'), items });
+  }
+  return { success: true, status, page: pg, currency: 'CNY', count: out.length, orders: out.slice(0, limit) };
+}
+
+async function orderTracking({ order_id }) {
+  if (!/^\d{10,}$/.test(String(order_id || ''))) throw new Error('Нужен order_id из tb_orders');
+  const { got } = await openAndCapture(`https://trade.taobao.com/trade/detail/trade_order_detail.htm?biz_order_id=${order_id}`, /mtop\.taobao\.order\.query\.detailv2/i, { waitMs: 20000, want: j => !!j?.data?.data });
+  if (!got.length) throw new Error('Не получил детали заказа');
+  const dd = got[got.length - 1].data.data;
+  const pk = dd.logisticsPackages?.fields?.packageInfos || [];
+  const la = Object.keys(dd).find(k => /^logisticsAddress_/.test(k));
+  const lg = la ? dd[la].fields?.logisticsData : null;
+  const steps = (dd[Object.keys(dd).find(k => /^statusStep_/.test(k))]?.fields?.pcDetailOrderStepVOList || []);
+  return {
+    success: true, orderId: String(order_id),
+    step: steps.find(x => x.orderStepStatus === 'CURRENT')?.orderStep || null,
+    shipped: steps.some(x => x.orderStep === '卖家发货' && x.orderStepStatus === 'PASSED'),
+    logisticsStatus: lg?.status || null, lastEvent: lg?.detailText || null,
+    packages: pk.map(x => ({ company: (x.companyInfos || []).map(c => c.companyName).join(', '), trackNo: x.mailNo || null, goods: (x.goodsInfos || []).map(g => ({ name: g.goodsName, qty: Number(g.goodsQuantity || 1), sku: g.sellProperty })) })),
+  };
+}
+
 // ---------- вход ----------
 async function isLoggedIn(c) {
   const cookies = await c.cookies('https://www.taobao.com');
@@ -661,9 +702,13 @@ const tools = [
     inputSchema: { type: 'object', properties: { cart_ids: { type: 'array', items: { type: 'string' } } }, required: ['cart_ids'] } },
   { name: 'tb_checkout_submit', description: 'Создать заказ (нажать 提交订单). ВЫЗЫВАТЬ ТОЛЬКО после явного «да» пользователя на конкретные товары и сумму из tb_checkout_preview. Проверяет, что итог равен expected_total, иначе не создаёт. Оплату НЕ делает: заказ остаётся «待付款», пользователь платит сам.',
     inputSchema: { type: 'object', properties: { cart_ids: { type: 'array', items: { type: 'string' } }, expected_total: { type: 'number' } }, required: ['cart_ids', 'expected_total'] } },
+  { name: 'tb_orders', description: 'Мои заказы Таобао: orderId, дата, магазин, статус (等待买家付款/买家已付款/卖家已发货/交易成功…), сумма, товары (название, вариант, кол-во, цена, ссылка, фото). status: all, unpaid, to_ship, shipped, to_rate.',
+    inputSchema: { type: 'object', properties: { status: { type: 'string', enum: ['all', 'unpaid', 'to_ship', 'shipped', 'to_rate'] }, limit: { type: 'number' } } } },
+  { name: 'tb_order_tracking', description: 'Трек-номер(а) по заказу: служба доставки, номер, товары в посылке, текущий этап и последнее событие.',
+    inputSchema: { type: 'object', properties: { order_id: { type: 'string' } }, required: ['order_id'] } },
 ];
 
-const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_image_search: imageSearch, tb_item: item, tb_compare: compare, tb_cart: cart, tb_cart_add: cartAdd, tb_cart_remove: cartRemove, tb_chats: chats, tb_read_chat: readChat, tb_send: send, tb_checkout_preview: checkoutPreview, tb_checkout_submit: checkoutSubmit };
+const handlers = { tb_status: status, tb_login: login, tb_search: search, tb_image_search: imageSearch, tb_item: item, tb_compare: compare, tb_cart: cart, tb_cart_add: cartAdd, tb_cart_remove: cartRemove, tb_chats: chats, tb_read_chat: readChat, tb_send: send, tb_checkout_preview: checkoutPreview, tb_checkout_submit: checkoutSubmit, tb_orders: orders, tb_order_tracking: orderTracking };
 
 const server = new Server({ name: 'mcp-taobao', version: '0.1.0' }, { capabilities: { tools: {} } });
 server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));

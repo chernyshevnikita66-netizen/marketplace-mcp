@@ -6,6 +6,7 @@ MCP-серверы для маркетплейсов: ИИ-агент (Claude Co
 |---|---|---|---|
 | [`aliexpress/`](aliexpress) | aliexpress.ru | поиск, все SKU с ценами и остатком, чаты с продавцами | локально |
 | [`taobao/`](taobao) | taobao.com / tmall | поиск по тексту и по фото, сравнение, корзина, чат с продавцом (旺旺) | локально |
+| [`dobropost/`](dobropost) | DobroPost (склад в Китае) | карточки входящих посылок + автосинхронизация заказов Таобао → DobroPost | локально |
 | [`avito/`](avito) | avito.ru | поиск, карточки, визуальный подбор, мессенджер (чтение, ответы, рассылка с лимитами) | локально или на VPS по ssh |
 
 Все три работают одинаково: настоящий Chrome под Playwright с постоянным профилем. Ты один раз входишь руками (логин, SMS, QR), дальше агент работает от твоей сессии. Пароли, ключи и куки в репозиторий не попадают: профили лежат в домашней папке.
@@ -25,6 +26,10 @@ claude mcp add ali -s user -- node "$PWD/aliexpress/server.js"
 # Taobao
 (cd taobao && npm install)
 claude mcp add taobao -s user -- node "$PWD/taobao/server.js"
+
+# DobroPost
+(cd dobropost && npm install)
+claude mcp add dobropost -s user -- node "$PWD/dobropost/server.js"
 
 # Avito (dist уже собран и содержит правки, пересобирать не нужно)
 (cd avito && npm install)

@@ -1,0 +1,13 @@
+{
+  "name": "mcp-dobropost",
+  "version": "0.1.0",
+  "type": "module",
+  "private": true,
+  "description": "MCP server for DobroPost: register incoming parcels (logged-in browser profile)",
+  "main": "server.js",
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.14.0",
+    "@modelcontextprotocol/sdk": "1.25.3",
+    "playwright": "1.58.1"
+  }
+}
