@@ -29,7 +29,7 @@ async function getContext({ headless = true } = {}) {
   if (!ctx) {
     ctx = await chromium.launchPersistentContext(PROFILE, {
       headless, viewport: { width: 1366, height: 900 }, locale: 'ru-RU', ...(process.env.ALI_CHANNEL !== 'chromium' ? { channel: 'chrome' } : {}),
-      args: ['--disable-blink-features=AutomationControlled', '--disable-gpu'],
+      args: ['--disable-blink-features=AutomationControlled', '--disable-gpu', '--disable-quic' /* QUIC (UDP) через VPN роняет первый запрос: ERR_SOCKET_NOT_CONNECTED */],
     });
     ctxHeadless = headless;
     ctx.on('close', () => { ctx = null; });

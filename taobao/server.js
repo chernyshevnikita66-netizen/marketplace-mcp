@@ -36,7 +36,7 @@ async function getContext({ headless = DEFAULT_HEADLESS, offscreen = true } = {}
     ctx = await chromium.launchPersistentContext(PROFILE, {
       headless, viewport: { width: 1366, height: 900 }, locale: 'zh-CN',
       ...(process.env.TB_CHANNEL !== 'chromium' ? { channel: 'chrome' } : {}),
-      args: ['--disable-blink-features=AutomationControlled', '--disable-gpu', ...(!headless && offscreen ? ['--window-position=-2400,0'] : [])],
+      args: ['--disable-blink-features=AutomationControlled', '--disable-gpu', '--disable-quic' /* QUIC (UDP) через VPN роняет первый запрос: ERR_SOCKET_NOT_CONNECTED */, ...(!headless && offscreen ? ['--window-position=-2400,0'] : [])],
     });
     ctxHeadless = headless; ctxOffscreen = offscreen;
     const me = ctx; me.on('close', () => { if (ctx === me) ctx = null; LOCK?.release(); });

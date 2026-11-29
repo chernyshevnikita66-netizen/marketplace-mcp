@@ -31,7 +31,7 @@ async function getContext({ headless = process.env.DP_HEADLESS !== '0' } = {}) {
     ctx = await chromium.launchPersistentContext(PROFILE, {
       headless, viewport: { width: 1366, height: 900 }, locale: 'ru-RU',
       ...(process.env.DP_CHANNEL !== 'chromium' ? { channel: 'chrome' } : {}),
-      args: ['--disable-blink-features=AutomationControlled', '--disable-gpu'],
+      args: ['--disable-blink-features=AutomationControlled', '--disable-gpu', '--disable-quic' /* QUIC (UDP) через VPN роняет первый запрос: ERR_SOCKET_NOT_CONNECTED */],
     });
     ctxHeadless = headless;
     const me = ctx; me.on('close', () => { if (ctx === me) ctx = null; LOCK?.release(); });
